@@ -20,9 +20,10 @@ from core import db, new_id, now_iso
 from services.design_wallet_service import design_wallet_service
 from services.plan_catalog import canonical_plan, plan_details
 from services.razorpay_service import razorpay_gateway
+from services.subscription_service import subscription_service
 
 
-PAID_PLANS = {"PREMIUM", "ENTERPRISE"}
+PAID_PLANS = {"STARTER", "PREMIUM", "ENTERPRISE"}
 LEASE_SECONDS = 300
 WEBHOOK_TTL_DAYS = 180
 RECONCILIATION_RETRY_SECONDS = 60
@@ -49,30 +50,49 @@ def _safe_payment(payment: dict) -> dict:
         "captured_at", "refunded_at", "subscription_expires_at", "razorpay_order_id",
         "razorpay_payment_id", "payment_method", "refund_status", "refund_amount",
         "refund_amount_paise", "receipt_number",
+        "promotion_code",
     )
     return {field: payment.get(field) for field in fields if payment.get(field) is not None}
 
 
 class RazorpayPaymentService:
-    async def create_order(self, plan: str, user: dict) -> dict:
+    async def create_order(self, plan: str, user: dict, *, founding_offer: bool = False) -> dict:
         razorpay_gateway.require_checkout_enabled(user)
         plan = canonical_plan(plan)
         if plan not in PAID_PLANS:
             raise HTTPException(400, "Select a paid subscription plan")
         details = plan_details(plan)
-        amount = int(details["price"])
+        payment_id = new_id()
+        promotion = None
+        if founding_offer:
+            if plan != "PREMIUM":
+                raise HTTPException(400, "The Founding Members offer applies only to Premium")
+            promotion = await subscription_service.reserve_founding_offer(user["company_id"], payment_id)
+            if not promotion:
+                raise HTTPException(409, "The Founding Members offer is no longer available for this account")
+        amount = int((promotion or {}).get("price_inr", details["price"]))
         if amount <= 0:
             raise HTTPException(400, "Selected plan cannot be purchased")
         mode = razorpay_gateway.mode()
         payment = {
-            "id": new_id(), "provider": "RAZORPAY", "kind": "SUBSCRIPTION",
+            "id": payment_id, "provider": "RAZORPAY", "kind": "SUBSCRIPTION",
             "company_id": user["company_id"], "user_id": user["id"], "plan": plan,
             "amount": amount, "amount_paise": amount * 100, "currency": "INR",
             "razorpay_mode": mode, "status": "CREATED",
             "receipt_number": f"SSP-{new_id().replace('-', '')[:16].upper()}",
             "created_at": now_iso(),
         }
-        await db.subscription_payments.insert_one(dict(payment))
+        if promotion:
+            payment["promotion"] = {
+                "code": "FOUNDING_PREMIUM", "slot_id": promotion["slot_id"],
+                "price_inr": amount, "billing_periods": promotion["billing_periods"],
+            }
+            payment["promotion_code"] = "FOUNDING_PREMIUM"
+        try:
+            await db.subscription_payments.insert_one(dict(payment))
+        except Exception:
+            await subscription_service.release_founding_offer(promotion, payment_id)
+            raise
         try:
             order = await razorpay_gateway.create_order({
                 "amount": payment["amount_paise"], "currency": "INR", "receipt": payment["receipt_number"],
@@ -81,13 +101,15 @@ class RazorpayPaymentService:
             })
         except HTTPException:
             await db.subscription_payments.update_one({"id": payment["id"]}, {"$set": {"status": "FAILED", "failed_at": now_iso(), "failure_reason": "ORDER_CREATION_FAILED"}})
+            await subscription_service.release_founding_offer(promotion, payment_id)
             raise
         order_id = str(order.get("id") or "")
         if not order_id:
             await db.subscription_payments.update_one({"id": payment["id"]}, {"$set": {"status": "FAILED", "failed_at": now_iso(), "failure_reason": "INVALID_PROVIDER_ORDER"}})
+            await subscription_service.release_founding_offer(promotion, payment_id)
             raise HTTPException(502, "Payment provider returned an invalid order")
         await db.subscription_payments.update_one({"id": payment["id"]}, {"$set": {"razorpay_order_id": order_id, "status": "PENDING", "provider_order_created_at": now_iso()}})
-        return {"payment_id": payment["id"], "order_id": order_id, "amount": payment["amount_paise"], "currency": "INR", "key_id": razorpay_gateway.public_key_id(), "plan": plan}
+        return {"payment_id": payment["id"], "order_id": order_id, "amount": payment["amount_paise"], "currency": "INR", "key_id": razorpay_gateway.public_key_id(), "plan": plan, "promotion": payment.get("promotion")}
 
     async def verify_browser_payment(self, order_id: str, payment_id: str, signature: str, user: dict) -> dict:
         # Verification must remain available after an owner disables new
@@ -248,6 +270,15 @@ class RazorpayPaymentService:
             "$set": {"company_id": payment["company_id"], "plan": payment["plan"], "status": "ACTIVE", "started_at": now_iso(), "expires_at": expires.isoformat(), "amount": payment["amount"], "max_sites": details["max_sites"], "max_supervisors": details["max_supervisors"], "storage_gb": details["storage_gb"], "trial": False, "updated_at": now_iso()},
             "$addToSet": {"applied_payment_ids": payment["id"]},
         }
+        if payment.get("promotion"):
+            update["$set"].update({
+                "founding_offer": True,
+                "founding_offer_price_inr": payment["amount"],
+                "founding_offer_billing_periods": payment["promotion"].get("billing_periods"),
+                # Checkout is one-time; this field informs the UI/admin that
+                # future renewals use the normal Premium catalogue price.
+                "next_renewal_price_inr": plan_details("PREMIUM")["price_inr"],
+            })
         if existing:
             updated = await db.subscriptions.find_one_and_update(
                 {"_id": existing["_id"], "applied_payment_ids": {"$ne": payment["id"]}}, update, return_document=ReturnDocument.AFTER
@@ -339,6 +370,11 @@ class RazorpayPaymentService:
             )
             return {"status": "FULFILLING", "payment": _safe_payment(payment), "idempotent": True}
         try:
+            if payment.get("promotion"):
+                # Redeem before subscription/credit side effects. The slot is
+                # an idempotent durable capacity claim, so a crash can resume
+                # without allowing an eleventh discounted fulfilment.
+                await subscription_service.redeem_founding_offer(payment)
             subscription = await self._apply_subscription(payment)
             await self._apply_credits(payment)
             await db.users.update_many({"company_id": payment["company_id"], "role": "CONTRACTOR"}, {"$set": {"plan": payment["plan"], "updated_at": now_iso()}})
@@ -631,6 +667,7 @@ class RazorpayPaymentService:
             if event_type == "payment.failed" and payment:
                 # Late failures never replace captured or leased fulfilment.
                 await db.subscription_payments.update_one({"id": payment["id"], "status": {"$in": ["CREATED", "PENDING", "AUTHORIZED", "FAILED"]}}, {"$set": {"status": "FAILED", "failed_at": now_iso(), "failure_reason": "PROVIDER_FAILED", "last_provider_status": "failed"}})
+                await subscription_service.release_founding_offer(payment.get("promotion"), payment["id"])
             elif event_type in {"payment.authorized", "payment.captured", "order.paid"} and payment and provider_payment_id:
                 provider = await razorpay_gateway.fetch_payment(provider_payment_id)
                 if str(provider.get("status", "")).lower() == "captured":

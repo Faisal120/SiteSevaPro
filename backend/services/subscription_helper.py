@@ -28,9 +28,15 @@ class DesignSubscriptionHelper:
         company_id,
     ):
 
-        return (
-            await self.plan(company_id)
-        ) == "PRO"
+        # ``PRO`` was the legacy name for Premium. Keep the helper for older
+        # callers while using the canonical entitlement tier.
+        return (await self.plan(company_id)) == "PREMIUM"
+
+    async def is_starter(self, company_id):
+        return (await self.plan(company_id)) == "STARTER"
+
+    async def is_premium_or_higher(self, company_id):
+        return (await self.plan(company_id)) in {"PREMIUM", "ENTERPRISE"}
 
     async def is_enterprise(
         self,

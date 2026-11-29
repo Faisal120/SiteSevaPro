@@ -94,6 +94,7 @@ from services.account_security import (
     normalize_phone,
 )
 from services.outbound_notification_service import outbound_notification_service
+from services.subscription_service import subscription_service
 from repositories.audit_repository import audit_repository
 
 MAP_GENERATION_COST = 5
@@ -354,6 +355,11 @@ async def create_team_member(
         phone = normalize_phone(body.phone)
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
+
+    if body.role == "SUPERVISOR":
+        # Limit enforcement belongs on the server; hiding the add button is
+        # not a subscription control.
+        await subscription_service.require_supervisor_capacity(user["company_id"])
 
     doc = {
         "id": new_id(),
@@ -875,24 +881,28 @@ async def get_all_plans(
 
 
 # ---------- SUBSCRIPTIONS ----------
-SUBSCRIPTION_CATALOG = tuple({**details, "currency": "INR", "billing_cycle": "MONTHLY"} for details in PLAN_CATALOG.values())
-
-
 @api.get("/subscription/plans")
 async def subscription_plans(_: dict = Depends(get_current_user)):
     """Return the commercial subscription catalog, not customer floor plans."""
-    return SUBSCRIPTION_CATALOG
+    return (await subscription_service.public_catalog())["plans"]
+
+
+@api.get("/subscription/catalog")
+async def public_subscription_catalog():
+    """Public, non-sensitive catalogue used by the marketing pricing page."""
+    return await subscription_service.public_catalog()
 
 
 @api.get("/subscription")
 async def my_subscription(user: dict = Depends(get_current_user)):
-    sub = await db.subscriptions.find_one({"company_id": user["company_id"]}, {"_id": 0})
-    return sub or {"plan": "FREE", "status": "ACTIVE"}
+    sub = await subscription_service.effective_subscription(user["company_id"])
+    entitlements = await subscription_service.entitlements(user["company_id"])
+    return {**(sub or {"plan": "FREE", "status": "ACTIVE"}), "entitlements": entitlements}
 
 @api.get("/subscription/current")
 async def current_subscription(user: dict = Depends(get_current_user)):
     """Canonical mobile subscription payload without guessed renewal values."""
-    sub = await db.subscriptions.find_one({"company_id": user["company_id"]}, {"_id": 0})
+    sub = await subscription_service.effective_subscription(user["company_id"])
     if not sub:
         return {"plan": user.get("plan", "FREE"), "status": "ACTIVE"}
     return {
@@ -1112,6 +1122,11 @@ async def on_start():
         await db.subscription_payments.create_index([("company_id", 1), ("created_at", -1)])
         await db.subscription_payments.create_index([("razorpay_mode", 1), ("status", 1), ("reconciliation_next_at", 1), ("created_at", 1)])
         await db.subscriptions.create_index("id", unique=True, sparse=True)
+        await db.subscriptions.create_index("company_id")
+        await db.subscription_settings.create_index("id", unique=True)
+        await db.founding_offer_slots.create_index("id", unique=True)
+        await db.founding_offer_slots.create_index([("status", 1), ("expires_at", 1)])
+        await db.founding_offer_slots.create_index([("company_id", 1), ("status", 1)])
         # This lock serialises distinct purchases for one company.  It avoids
         # a non-transactional read/modify/write race on subscription expiry.
         await db.subscription_fulfilment_locks.create_index("company_id", unique=True)

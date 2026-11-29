@@ -22,6 +22,7 @@ os.environ.setdefault("SUPER_ADMIN_EMAIL", "admin@example.test")
 os.environ.setdefault("SUPER_ADMIN_PASSWORD", "not-a-production-password")
 
 from services import razorpay_payment_service as payment_module
+from services import subscription_service as subscription_module
 from services.plan_catalog import plan_details
 
 
@@ -77,8 +78,11 @@ def mongo_db(monkeypatch, mongo_event_loop):
         run(mongo_event_loop, database.notifications.create_index("dedupe_key", unique=True, sparse=True))
         run(mongo_event_loop, database.razorpay_webhook_events.create_index("event_id", unique=True))
         run(mongo_event_loop, database.razorpay_refunds.create_index("razorpay_refund_id", unique=True))
+        run(mongo_event_loop, database.founding_offer_slots.create_index("id", unique=True))
+        run(mongo_event_loop, database.subscription_settings.create_index("id", unique=True))
 
         monkeypatch.setattr(payment_module, "db", database)
+        monkeypatch.setattr(subscription_module, "db", database)
         monkeypatch.setattr(payment_module.razorpay_gateway, "mode", lambda: "test")
 
         async def ensure_wallet(company_id: str):
@@ -358,4 +362,81 @@ def test_reconciliation_is_fair_and_still_works_when_new_checkout_is_disabled(mo
         assert one["recovered"] == 1
         assert two["recovered"] == 1
         assert await mongo_db.subscription_payments.count_documents({"status": "CAPTURED"}) == 2
+    run(mongo_event_loop, scenario())
+
+
+def test_catalogue_starter_limits_and_premium_trial_lifecycle(mongo_db, mongo_event_loop, monkeypatch):
+    async def scenario():
+        service = subscription_module.SubscriptionService()
+        monkeypatch.setenv("PREMIUM_TRIAL_ENABLED", "true")
+        monkeypatch.setenv("PREMIUM_TRIAL_DAYS", "15")
+        monkeypatch.setenv("PREMIUM_TRIAL_AI_CREDITS", "250")
+        trial = await service.activate_premium_trial("trial-company", "admin-1")
+        assert trial["plan"] == "PREMIUM"
+        assert trial["trial"] is True
+        entitlements = await service.entitlements("trial-company")
+        assert entitlements["trial_days_remaining"] in {14, 15}
+        assert entitlements["max_sites"] is None
+        wallet = await mongo_db.design_wallets.find_one({"company_id": "trial-company"})
+        assert wallet["credits"] == 250
+        with pytest.raises(HTTPException):
+            await service.activate_premium_trial("trial-company", "admin-1")
+
+        await mongo_db.subscriptions.update_one(
+            {"company_id": "trial-company"},
+            {"$set": {"expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), "trial_expiry": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()}},
+        )
+        expired = await service.effective_subscription("trial-company")
+        assert expired["plan"] == "FREE"
+        assert expired["status"] == "ACTIVE"
+        assert expired["trial"] is False
+
+        await mongo_db.subscriptions.insert_one({"id": "starter-sub", "company_id": "starter-company", "plan": "STARTER", "status": "ACTIVE"})
+        starter = await service.entitlements("starter-company")
+        assert starter["max_sites"] == 3
+        assert starter["max_supervisors"] == 5
+        assert starter["monthly_design_credits"] == 0
+    run(mongo_event_loop, scenario())
+
+
+def test_founding_offer_capacity_is_atomic_and_only_redeemed_after_success(mongo_db, mongo_event_loop):
+    async def scenario():
+        await mongo_db.subscription_settings.insert_one({"id": "commercial", "founding_offer": {"enabled": True, "max_redemptions": 10, "price_inr": 999, "billing_periods": 3, "reservation_minutes": 60}})
+        service = subscription_module.SubscriptionService()
+        reservations = await asyncio.gather(*[
+            service.reserve_founding_offer(f"company-{number}", f"payment-{number}")
+            for number in range(11)
+        ])
+        claimed = [(number, reservation) for number, reservation in enumerate(reservations) if reservation]
+        assert len(claimed) == 10
+        assert await mongo_db.founding_offer_slots.count_documents({"status": "REDEEMED"}) == 0
+        for number, reservation in claimed:
+            assert await service.redeem_founding_offer({"id": f"payment-{number}", "company_id": f"company-{number}", "promotion": {"slot_id": reservation["slot_id"]}})
+        assert await mongo_db.founding_offer_slots.count_documents({"status": "REDEEMED"}) == 10
+        assert await service.reserve_founding_offer("company-extra", "payment-extra") is None
+    run(mongo_event_loop, scenario())
+
+
+def test_server_uses_catalogue_amounts_for_starter_and_founding_premium(mongo_db, mongo_event_loop, monkeypatch):
+    async def scenario():
+        service = payment_module.RazorpayPaymentService()
+        monkeypatch.setattr(payment_module.razorpay_gateway, "require_checkout_enabled", lambda _user: None)
+        monkeypatch.setattr(payment_module.razorpay_gateway, "mode", lambda: "test")
+        monkeypatch.setattr(payment_module.razorpay_gateway, "public_key_id", lambda: "rzp_test_catalogue")
+        async def create_order(payload):
+            return {"id": f"order_{payload['receipt']}"}
+        monkeypatch.setattr(payment_module.razorpay_gateway, "create_order", create_order)
+        user = {"id": "starter-user", "company_id": "starter-company"}
+        starter = await service.create_order("STARTER", user)
+        assert starter["amount"] == 49_900
+        stored_starter = await mongo_db.subscription_payments.find_one({"id": starter["payment_id"]})
+        assert stored_starter["amount"] == 499
+        assert stored_starter["amount_paise"] == 49_900
+
+        await mongo_db.subscription_settings.insert_one({"id": "commercial", "founding_offer": {"enabled": True, "max_redemptions": 10, "price_inr": 999, "billing_periods": 3, "reservation_minutes": 60}})
+        premium = await service.create_order("PREMIUM", {"id": "premium-user", "company_id": "premium-company"}, founding_offer=True)
+        assert premium["amount"] == 99_900
+        stored_premium = await mongo_db.subscription_payments.find_one({"id": premium["payment_id"]})
+        assert stored_premium["amount"] == 999
+        assert stored_premium["promotion"]["code"] == "FOUNDING_PREMIUM"
     run(mongo_event_loop, scenario())

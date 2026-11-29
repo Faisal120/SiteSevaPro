@@ -26,6 +26,7 @@ Role = Literal[
 
 Plan = Literal[
     "FREE",
+    "STARTER",
     "PRO",
     "PREMIUM",
     "ENTERPRISE",

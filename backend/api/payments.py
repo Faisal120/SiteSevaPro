@@ -26,7 +26,8 @@ router = APIRouter(
 
 
 class RazorpayOrderIn(BaseModel):
-    plan: Literal["PREMIUM", "ENTERPRISE", "PRO"]
+    plan: Literal["STARTER", "PREMIUM", "ENTERPRISE", "PRO"]
+    founding_offer: bool = False
 
 
 class RazorpayVerifyIn(BaseModel):
@@ -41,7 +42,9 @@ async def create_subscription_order(
     user=Depends(require_roles("CONTRACTOR")),
 ):
     """Creates a trusted, one-time Razorpay order for the selected paid plan."""
-    return await razorpay_payment_service.create_order(body.plan, user)
+    return await razorpay_payment_service.create_order(
+        body.plan, user, founding_offer=body.founding_offer,
+    )
 
 
 @router.get("/subscription/checkout-availability")

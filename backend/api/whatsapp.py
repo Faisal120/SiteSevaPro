@@ -46,16 +46,13 @@ async def whatsapp_webhook(request: Request):
             value = change.get("value") or {}
             for status in value.get("statuses", []):
                 errors = status.get("errors") or []
-                error = None
-                if errors:
-                    item = errors[0]
-                    error = item.get("title") or item.get("message") or str(item)
+                provider_error = errors[0] if errors and isinstance(errors[0], dict) else None
                 if status.get("id") and status.get("status"):
                     await outbound_notification_service.update_provider_status(
                         status["id"],
                         status["status"],
                         status.get("timestamp"),
-                        error,
+                        provider_error,
                     )
     return {"ok": True}
 
@@ -89,6 +86,22 @@ async def whatsapp_status(_: dict = Depends(require_roles("SUPER_ADMIN"))):
                 "siteseva_approval_update",
             ),
         },
+        "template_languages": {
+            "account_approved": os.getenv("WHATSAPP_ACCOUNT_APPROVED_TEMPLATE_LANGUAGE") or os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+            "credentials": os.getenv("WHATSAPP_ACTIVATION_TEMPLATE_LANGUAGE") or os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+            "password_reset": os.getenv("WHATSAPP_PASSWORD_RESET_TEMPLATE_LANGUAGE") or os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+            "approval": os.getenv("WHATSAPP_APPROVAL_TEMPLATE_LANGUAGE") or os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en"),
+        },
+        # A phone-number lookup confirms the sending number, not a template's
+        # approval/category/body contract. This explicit reminder prevents an
+        # HTTP 200 lookup from being mistaken for template validation.
+        "template_contract": {
+            "account_approved": {"body_text_parameters": 3, "authentication_button": False},
+            "credentials": {"body_text_parameters": 1, "authentication_copy_code_button_index": 0},
+            "password_reset": {"body_text_parameters": 1, "authentication_copy_code_button_index": 0},
+            "approval": {"body_text_parameters": 3, "authentication_button": False},
+            "meta_manager_confirmation_required": True,
+        },
     }
 
 
@@ -104,10 +117,15 @@ async def whatsapp_deliveries(
         "id": 1,
         "event": 1,
         "status": 1,
-        "to": 1,
+        "recipient_masked": 1,
         "template_name": 1,
         "provider_message_id": 1,
         "last_error": 1,
+        "provider_http_status": 1,
+        "provider_error_code": 1,
+        "provider_error_subcode": 1,
+        "provider_fbtrace_id": 1,
+        "diagnostics_sanitized": 1,
         "attempts": 1,
         "created_at": 1,
         "updated_at": 1,
@@ -117,8 +135,14 @@ async def whatsapp_deliveries(
         projection,
     ).sort("created_at", -1).limit(limit).to_list(limit)
     for record in records:
+        # New records contain only a persisted mask. Safely support historic
+        # records while their old raw recipient field is retained for audit.
         phone = record.pop("to", "")
-        record["recipient"] = (
+        record["recipient"] = record.pop("recipient_masked", None) or (
             f"{phone[:3]}••••••{phone[-3:]}" if len(phone) >= 6 else "••••"
         )
+        if not record.pop("diagnostics_sanitized", False) and record.get("last_error"):
+            # Historic rows may pre-date the response-sanitisation boundary.
+            # Do not expose a provider-supplied legacy error body to the UI.
+            record["last_error"] = "Legacy provider failure recorded; detailed provider text is intentionally hidden."
     return records

@@ -27,6 +27,8 @@ val hasReleaseSigning = listOf(
     releaseKeyAlias,
     releaseKeyPassword,
 ).all { !it.isNullOrBlank() }
+val releaseRequested = gradle.startParameter.taskNames.any { it.contains("release", ignoreCase = true) || it.contains("bundle", ignoreCase = true) }
+if (releaseRequested && !hasReleaseSigning) throw GradleException("Release signing is required. Provide android/key.properties or SITESEVA_KEYSTORE_* variables.")
 
 android {
     namespace = "com.nexa.siteseva"
@@ -67,10 +69,7 @@ android {
 
     buildTypes {
         release {
-            // Local release smoke tests fall back to the debug key. Play Store
-            // bundles must provide key.properties or SITESEVA_KEYSTORE_* vars.
             signingConfig = signingConfigs.findByName("release")
-                ?: signingConfigs.getByName("debug")
         }
     }
 }

@@ -5,6 +5,7 @@ from pydantic import BaseModel
 
 SubscriptionPlan = Literal[
     "FREE",
+    "STARTER",
     "PRO",
     "PREMIUM",
     "ENTERPRISE",

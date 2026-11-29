@@ -1,13 +1,16 @@
 export const PLAN_FEATURES = {
   FREE: {
     name: "Free",
-    price: 0,
     color: "bg-white",
-    features: ["1 active site", "2 supervisor accounts", "Basic estimates", "Daily reports", "Core material and labour tracking"],
+    features: ["1 active site", "2 supervisor accounts", "Basic estimates", "Daily reports", "Basic labour, material and expense tracking"],
+  },
+  STARTER: {
+    name: "Starter",
+    color: "bg-white",
+    features: ["Up to 3 active sites", "Up to 5 supervisor accounts", "Labour Wallet & Ledger", "Stock, expenses and vendor management", "Standard PDF reports"],
   },
   PREMIUM: {
     name: "Premium",
-    price: 2999,
     color: "bg-white ring-2 ring-[#3B82F6]",
     features: [
       "Unlimited sites & supervisors",
@@ -24,10 +27,9 @@ export const PLAN_FEATURES = {
   },
   ENTERPRISE: {
     name: "Enterprise",
-    price: 4999,
     color: "bg-[#171717] text-white",
     features: [
-      "Everything in Pro",
+      "Everything in Premium",
       "Furnished 3D plan renderer",
       "1,000 monthly design credits",
       "Electrical, plumbing & structure overlays",

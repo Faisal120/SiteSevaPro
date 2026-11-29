@@ -12,7 +12,7 @@ export default function CompanyCard({ user, stats, branding, subscription }) {
   const company = branding?.company_name || user?.company_name || "SiteSeva Construction";
   const owner = user?.full_name || "Contractor";
   const plan = (subscription?.plan || user?.plan || "FREE").toUpperCase();
-  const planLabel = plan === "PREMIUM" ? "Pro" : plan === "ENTERPRISE" ? "Enterprise" : "Free";
+  const planLabel = plan === "PREMIUM" ? "Premium" : plan === "STARTER" ? "Starter" : plan === "ENTERPRISE" ? "Enterprise" : "Free";
   const isEnterprise = plan === "ENTERPRISE";
 
   return (

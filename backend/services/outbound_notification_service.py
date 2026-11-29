@@ -7,9 +7,9 @@ rejected, or could not send the notification.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
+import re
 import smtplib
 from email.message import EmailMessage
 from typing import Any
@@ -24,6 +24,120 @@ from services.whatsapp_templates import authentication_components
 logger = logging.getLogger("siteseva.outbound")
 
 
+# Meta error messages are provider supplied and can contain unexpected request
+# context. Keep only validated numeric identifiers and a local safe summary.
+_FBTRACE_ID = re.compile(r"^[A-Za-z0-9_-]{6,128}$")
+_TEMPLATE_NAME = re.compile(r"^[a-z0-9_]{1,512}$")
+_LANGUAGE_CODE = re.compile(r"^[a-z]{2,3}(?:_[A-Z]{2})?$")
+
+_META_ERROR_DESCRIPTIONS = {
+    4: "Meta rate limit reached. Retry later.",
+    10: "Meta rejected this action for the configured app or business permissions.",
+    100: "Meta rejected an invalid WhatsApp template request parameter.",
+    190: "Meta rejected the WhatsApp access token. Check the token and its permissions.",
+    368: "Meta temporarily restricted messaging for this account.",
+    131000: "Meta could not process the WhatsApp message request.",
+    131005: "Meta rejected the message because WhatsApp account access is unavailable.",
+    131026: "Meta could not deliver the message to the recipient.",
+    131047: "Meta rejected the message outside the permitted customer conversation window.",
+    131048: "Meta temporarily limited messaging because of quality or spam protection.",
+    132000: "The template parameter count does not match Meta's approved template.",
+    132001: "The template name or language is not approved in Meta WhatsApp Manager.",
+    132012: "The template parameter format does not match Meta's approved template.",
+    133016: "Meta temporarily restricted this phone number's registration or messaging activity.",
+}
+
+
+def _numeric_meta_value(value: Any) -> int | None:
+    """Accept bounded numeric provider identifiers, never arbitrary strings."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and 0 <= value <= 2_147_483_647:
+        return value
+    if isinstance(value, str) and value.isdigit() and len(value) <= 10:
+        parsed = int(value)
+        return parsed if parsed <= 2_147_483_647 else None
+    return None
+
+
+def _sanitized_provider_diagnostics(payload: Any, http_status: int | None = None) -> dict[str, Any]:
+    """Extract only safe provider diagnostics from a Graph API error object."""
+    error = payload.get("error", payload) if isinstance(payload, dict) else {}
+    error = error if isinstance(error, dict) else {}
+    code = _numeric_meta_value(error.get("code"))
+    subcode = _numeric_meta_value(error.get("error_subcode"))
+    fbtrace = error.get("fbtrace_id")
+    diagnostics: dict[str, Any] = {}
+    if isinstance(http_status, int) and 100 <= http_status <= 599:
+        diagnostics["provider_http_status"] = http_status
+    if code is not None:
+        diagnostics["provider_error_code"] = code
+    if subcode is not None:
+        diagnostics["provider_error_subcode"] = subcode
+    if isinstance(fbtrace, str) and _FBTRACE_ID.fullmatch(fbtrace):
+        diagnostics["provider_fbtrace_id"] = fbtrace
+    diagnostics["last_error"] = _META_ERROR_DESCRIPTIONS.get(
+        code,
+        "WhatsApp provider rejected the message request." if code is not None else "WhatsApp provider request failed.",
+    )
+    return diagnostics
+
+
+def _template_contract_error(
+    *,
+    event: str,
+    template_name: str,
+    language: str,
+    values: list[str],
+    components: list[dict[str, Any]] | None,
+) -> str | None:
+    """Validate the local contract before an opaque Meta API call.
+
+    Meta's phone-number lookup does not expose approved template definitions,
+    so category/status/order must still be confirmed in WhatsApp Manager.
+    This prevents known local mismatches without retaining template values.
+    """
+    if not _TEMPLATE_NAME.fullmatch(template_name or ""):
+        return "Template name is invalid. Confirm the approved template name in Meta WhatsApp Manager."
+    if not _LANGUAGE_CODE.fullmatch(language or ""):
+        return "Template language code is invalid. Confirm the approved template language in Meta WhatsApp Manager."
+    expected_counts = {
+        "ACCOUNT_APPROVED": 3,
+        "ACTIVATION_OTP": 1,
+        "PASSWORD_RESET_OTP": 1,
+        "APPLICATION_STATUS": 3,
+    }
+    expected = expected_counts.get(event)
+    if expected is not None and len(values) != expected:
+        return "Template parameter count does not match the local template contract."
+    if any(not isinstance(value, str) for value in values):
+        return "Template parameters must be text values."
+    if event in {"ACTIVATION_OTP", "PASSWORD_RESET_OTP"}:
+        if not isinstance(components, list) or len(components) != 2:
+            return "Authentication template must include body and Copy Code button components."
+        body, button = components
+        body_parameters = body.get("parameters") if isinstance(body, dict) else None
+        button_parameters = button.get("parameters") if isinstance(button, dict) else None
+        if (
+            not isinstance(body, dict)
+            or body.get("type") != "body"
+            or not isinstance(body_parameters, list)
+            or len(body_parameters) != 1
+            or body_parameters[0].get("type") != "text"
+            or not isinstance(button, dict)
+            or button.get("type") != "button"
+            or button.get("sub_type") != "url"
+            or str(button.get("index")) != "0"
+            or not isinstance(button_parameters, list)
+            or len(button_parameters) != 1
+            or button_parameters[0].get("type") != "text"
+        ):
+            return "Authentication Copy Code button configuration does not match the local Meta template contract."
+    elif components:
+        return "This template must not include authentication components."
+    return None
+
+
 def _template_parameters(values: list[str]) -> list[dict[str, str]]:
     return [{"type": "text", "text": str(value)} for value in values]
 
@@ -34,7 +148,9 @@ def _public_delivery(delivery: dict) -> dict:
         "channel": delivery["channel"],
         "event": delivery["event"],
         "status": delivery["status"],
-        "recipient": mask_phone(delivery.get("to", "")),
+        # New records persist only the mask. ``to`` is read solely for legacy
+        # records created before diagnostics were hardened.
+        "recipient": delivery.get("recipient_masked") or mask_phone(delivery.get("to", "")),
         "provider_message_id": delivery.get("provider_message_id"),
         "error": delivery.get("last_error"),
         "created_at": delivery["created_at"],
@@ -65,18 +181,19 @@ class OutboundNotificationService:
     ) -> dict:
         try:
             normalized = normalize_phone(phone)
-        except ValueError as error:
+        except ValueError:
             delivery = {
                 "id": new_id(),
                 "channel": "WHATSAPP",
                 "event": event,
                 "user_id": user_id,
                 "company_id": company_id,
-                "to": str(phone or ""),
+                "recipient_masked": "••••",
                 "template_name": template_name,
                 "status": "INVALID_PHONE",
                 "attempts": 0,
-                "last_error": str(error),
+                "last_error": "Registered WhatsApp number is invalid.",
+                "diagnostics_sanitized": True,
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
             }
@@ -95,16 +212,31 @@ class OutboundNotificationService:
             "event": event,
             "user_id": user_id,
             "company_id": company_id,
-            "to": normalized,
+            "recipient_masked": mask_phone(normalized),
             "template_name": template_name,
             "status": "PENDING",
             "attempts": 0,
+            "diagnostics_sanitized": True,
             "created_at": now_iso(),
             "updated_at": now_iso(),
         }
         if dedupe_key:
             delivery["dedupe_key"] = dedupe_key
         await db.outbound_notifications.insert_one(dict(delivery))
+
+        selected_language = language or os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en")
+        contract_error = _template_contract_error(
+            event=event,
+            template_name=template_name,
+            language=selected_language,
+            values=values,
+            components=components,
+        )
+        if contract_error:
+            delivery["status"] = "INVALID_TEMPLATE"
+            delivery["last_error"] = contract_error
+            await self._save_result(delivery)
+            return _public_delivery(delivery)
 
         token, phone_number_id, version = self._config()
         if not token or not phone_number_id:
@@ -121,8 +253,7 @@ class OutboundNotificationService:
             "template": {
                 "name": template_name,
                 "language": {
-                    "code": language
-                    or os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en")
+                    "code": selected_language
                 },
             },
         }
@@ -141,23 +272,32 @@ class OutboundNotificationService:
             delivery["attempts"] = attempt
             try:
                 response = await asyncio.to_thread(requests.post, url, headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}, json=payload, timeout=20)
-                body = response.json() if response.content else {}
+                try:
+                    body = response.json() if response.content else {}
+                except ValueError:
+                    body = {}
                 if response.ok:
                     delivery["status"] = "ACCEPTED"
                     delivery["provider_message_id"] = (body.get("messages") or [{}])[0].get("id")
                     delivery["accepted_at"] = now_iso()
+                    delivery["provider_http_status"] = response.status_code
+                    for field in (
+                        "provider_error_code",
+                        "provider_error_subcode",
+                        "provider_fbtrace_id",
+                        "last_error",
+                    ):
+                        delivery.pop(field, None)
                     break
-                # Meta error bodies can contain provider-side diagnostics. They
-                # are not needed by the app and must not be retained or exposed.
-                message = "WhatsApp provider rejected the template request"
+                diagnostics = _sanitized_provider_diagnostics(body, response.status_code)
+                delivery.update(diagnostics)
                 if response.status_code not in {429, 500, 502, 503, 504} or attempt == 3:
                     delivery["status"] = "RATE_LIMITED" if response.status_code == 429 else "FAILED"
-                    delivery["last_error"] = message
                     break
             except (requests.Timeout, requests.ConnectionError) as error:
                 if attempt == 3:
                     delivery["status"] = "FAILED"
-                    delivery["last_error"] = type(error).__name__
+                    delivery["last_error"] = "WhatsApp provider connection timed out or was unavailable."
                     logger.warning("WhatsApp template delivery failed for %s", event)
                     break
             except Exception as error:
@@ -318,7 +458,7 @@ class OutboundNotificationService:
         provider_message_id: str,
         status: str,
         timestamp: str | None = None,
-        error: str | None = None,
+        provider_error: dict[str, Any] | None = None,
     ) -> None:
         normalised = status.upper()
         current = await db.outbound_notifications.find_one({"provider_message_id": provider_message_id}, {"_id": 0, "status": 1})
@@ -330,8 +470,10 @@ class OutboundNotificationService:
             "provider_updated_at": timestamp or now_iso(),
             "updated_at": now_iso(),
         }
-        if error:
-            patch["last_error"] = error[:500]
+        if provider_error:
+            # Webhook error objects are provider supplied; apply the same
+            # allow-list as send failures rather than retaining their text.
+            patch.update(_sanitized_provider_diagnostics(provider_error))
         await db.outbound_notifications.update_one(
             {"provider_message_id": provider_message_id},
             {"$set": patch},

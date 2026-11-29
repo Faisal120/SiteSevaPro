@@ -1,9 +1,10 @@
 import uuid
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from core import db
 from services.plan_catalog import canonical_plan, plan_details
+from services.subscription_service import subscription_service
 
 
 class SubscriptionRepository:
@@ -29,10 +30,10 @@ class SubscriptionRepository:
 
             "storage_gb": plan_details("FREE")["storage_gb"],
 
-            "trial":True,
-
-            "trial_expiry": (datetime.now(timezone.utc) + timedelta(days=plan_details("FREE")["trial_days"])).isoformat(),
-            "expires_at": (datetime.now(timezone.utc) + timedelta(days=plan_details("FREE")["trial_days"])).isoformat(),
+            # Free access is an actual free plan.  A separately administered
+            # Premium trial must never be confused with a time-limited Free
+            # subscription.
+            "trial": False,
 
             "created_at":datetime.utcnow().isoformat()
 
@@ -49,26 +50,8 @@ class SubscriptionRepository:
         company_id: str,
     ):
 
-        subscription = await db.subscriptions.find_one(
-
-            {
-                "company_id": company_id,
-                "status": "ACTIVE",
-            },
-
-            {
-                "_id": 0,
-            },
-
-        )
-        if not subscription:
-            return None
-        expiry = subscription.get("expires_at") or subscription.get("trial_expiry")
-        if expiry and str(expiry) <= datetime.now(timezone.utc).isoformat():
-            await db.subscriptions.update_one(
-                {"id": subscription.get("id"), "status": "ACTIVE"},
-                {"$set": {"status": "EXPIRED", "expired_at": datetime.now(timezone.utc).isoformat()}},
-            )
+        subscription = await subscription_service.effective_subscription(company_id)
+        if not subscription or subscription.get("status") != "ACTIVE":
             return None
         subscription["plan"] = canonical_plan(subscription.get("plan"))
         return subscription

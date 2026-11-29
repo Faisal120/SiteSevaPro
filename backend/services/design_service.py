@@ -7,6 +7,7 @@ from repositories.subscription_repository import (
 from services.design_wallet_service import (
     design_wallet_service,
 )
+from services.subscription_service import subscription_service
 
 from services.design_engine.engine import (
     design_engine,
@@ -50,10 +51,10 @@ class DesignService:
             user["company_id"]
         )
 
-        if body.design_type == "3D" and plan == "FREE":
-            raise Exception(
-                "Upgrade to PRO to generate 3D designs."
-            )
+        if body.design_type == "3D":
+            await subscription_service.require_feature(user["company_id"], "floor_plan_3d")
+        else:
+            await subscription_service.require_feature(user["company_id"], "floor_plan_2d")
 
         await design_wallet_service.consume(
             user["company_id"],
@@ -158,8 +159,7 @@ class DesignService:
         if not design:
             raise ValueError("Approved 2D plan not found.")
         plan = await subscription_repository.get_plan(user["company_id"])
-        if plan == "FREE":
-            raise ValueError("Upgrade to Pro or Enterprise to generate 3D plans.")
+        await subscription_service.require_feature(user["company_id"], "floor_plan_3d")
         floor_plans = (design.get("outputs") or {}).get("floor_plans") or []
         selected = next((item for item in floor_plans if item["floor_number"] == floor_number), None)
         if not selected:
@@ -192,6 +192,7 @@ class DesignService:
         drawing_type = drawing_type.upper()
         if drawing_type not in technical_drawing_service.DRAWING_TYPES:
             raise ValueError("Choose electrical, plumbing, column, structural, foundation, or door/window schedule.")
+        await subscription_service.require_feature(user["company_id"], "technical_overlays")
 
         design = await design_repository.get_by_id(
             design_id,
@@ -228,6 +229,10 @@ class DesignService:
         floor_number: int = 1,
     ):
         drawing_type = drawing_type.upper()
+        await subscription_service.require_feature(
+            user["company_id"],
+            "standard_pdf_reports" if drawing_type == "FLOOR" else "branded_pdf_export",
+        )
         if drawing_type not in cad_pdf_service.DRAWING_TYPES:
             raise ValueError("Unsupported PDF drawing type.")
 

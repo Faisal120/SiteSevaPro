@@ -10,6 +10,7 @@ from fastapi import HTTPException
 from openai import AsyncOpenAI
 
 from core import db, new_id, now_iso
+from services.subscription_service import subscription_service
 
 logger = logging.getLogger("siteseva.ai")
 
@@ -29,6 +30,8 @@ class AiAssistantService:
         return {"messages": messages}
 
     async def send_message(self, text: str, user: dict) -> dict:
+        if user.get("role") != "SUPER_ADMIN":
+            await subscription_service.require_feature(user["company_id"], "ai_assistant")
         prompt = text.strip()
         if not prompt:
             raise HTTPException(422, "Message is required")
@@ -63,6 +66,8 @@ class AiAssistantService:
         requested_context: dict[str, Any],
         user: dict,
     ) -> str:
+        if user.get("role") != "SUPER_ADMIN":
+            await subscription_service.require_feature(user["company_id"], "ai_analytics")
         workspace = await self._workspace_context(user)
         instructions = {
             "material_estimate": "Estimate likely material quantities and state assumptions.",
