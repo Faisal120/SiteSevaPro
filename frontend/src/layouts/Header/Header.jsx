@@ -53,13 +53,16 @@ export default function Header({
         top-0
         z-40
 
-        h-20
+        h-16
+        sm:h-20
 
         flex
         items-center
         justify-between
 
-        px-8
+        px-3
+        sm:px-5
+        lg:px-8
 
         ${theme === "dark" ? "bg-[#0d0e10]/95 text-[#f5f7fa] border-[#25272c] shadow-none" : "bg-white/80 border-slate-200/70 shadow-sm"}
         backdrop-blur-2xl
@@ -72,7 +75,7 @@ export default function Header({
         >
             {/* Left */}
 
-            <div className="flex items-center gap-4">
+            <div className="flex min-w-0 items-center gap-2 sm:gap-4">
 
                 <button
                     onClick={() => setMobileOpen(true)}
@@ -159,7 +162,7 @@ export default function Header({
 
             {/* Right */}
 
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-2 sm:gap-4">
 
                 {/* Create */}
 
@@ -231,7 +234,7 @@ export default function Header({
 
                 <button
                     onClick={() => setOpen(!open)}
-                    className="ss-header-user
+                    className="ss-header-user hidden sm:flex
             flex
             items-center
 

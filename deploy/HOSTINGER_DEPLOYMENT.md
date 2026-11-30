@@ -129,6 +129,14 @@ existing customer expiry dates. Premium trials are granted by Super Admin,
 last 15 days by default, and downgrade to Free limits at expiry without
 deleting customer data.
 
+AI credit packs are optional one-time purchases. Configure reviewed pack codes,
+credits, INR amounts, display order and the global enable switch only through
+the authenticated Super Admin catalogue after deployment; it is disabled by
+default. The API snapshots the approved server-side pack on each order, verifies capture
+and signature before incrementing a wallet, and stores a payment-id marker so
+a browser retry or duplicate webhook cannot grant credits twice. Do not add
+credit-pack prices to the React build or accept them from request bodies.
+
 Before the restart, run the password-state migration against a staging copy first. It defaults to dry-run and never creates passwords or deletes records:
 
 ```bash

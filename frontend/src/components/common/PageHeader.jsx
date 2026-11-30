@@ -10,25 +10,25 @@ export default function PageHeader({
 
     return (
 
-        <div className="flex flex-col xl:flex-row justify-between gap-5 items-start xl:items-center">
+        <div className="ss-page-header">
 
             <div>
 
-                <h1 className="text-3xl font-bold">
+                <h1 className="font-display text-2xl font-extrabold tracking-tight sm:text-3xl">
 
                     {title}
 
                 </h1>
 
-                <p className="mt-2 text-slate-500">
+                {subtitle && <p className="mt-1.5 max-w-3xl text-sm text-slate-500 dark:text-slate-300">
 
                     {subtitle}
 
-                </p>
+                </p>}
 
             </div>
 
-            <div className="flex gap-3">
+            <div className="flex w-full flex-wrap gap-2 sm:w-auto">
 
                 {actions}
 

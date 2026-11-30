@@ -1,28 +1,20 @@
 import React from "react";
-import { Coins } from "lucide-react";
+import { Coins, Plus, Save, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
-import { EmptyState } from "@/components/dashboard/Primitives";
-import { fmtDate, inr } from "@/lib/constants";
+import PageHeader from "@/components/common/PageHeader";
 
-const statusStyle = {
-  PENDING: "bg-blue-500/15 text-blue-300",
-  APPROVED: "bg-emerald-500/15 text-emerald-300",
-  REJECTED: "bg-red-500/15 text-red-300",
-  FAILED: "bg-red-500/15 text-red-300",
-  PROCESSING: "bg-blue-500/15 text-blue-300",
-};
+const emptyPack = () => ({ code: "", name: "", credits: "", price_inr: "", active: true, display_order: 0 });
 
 export default function DesignCreditRequests() {
-  const [status, setStatus] = React.useState("PENDING");
-  const [requests, setRequests] = React.useState([]);
-  const load = React.useCallback(async () => {
-    const response = await api.get("/design-wallet/purchase/admin", { params: { status } });
-    setRequests(response.data || []);
-  }, [status]);
-  React.useEffect(() => { load().catch(() => toast.error("Unable to load credit requests")); }, [load]);
-  return <div className="space-y-6 ss-fade-in">
-    <div className="flex flex-wrap items-end justify-between gap-4"><div><p className="text-xs font-semibold uppercase tracking-[.18em] text-blue-400">Design Studio</p><h1 className="mt-1 font-display text-3xl font-extrabold tracking-tight">Legacy credit history</h1><p className="mt-1 text-sm text-gray-500">Manual UPI credit purchases are retired. This page is read-only for historical records.</p></div><div className="flex flex-wrap gap-2">{["PENDING", "PROCESSING", "APPROVED", "REJECTED", "FAILED"].map((item) => <button key={item} onClick={() => setStatus(item)} className={`rounded-lg px-3 py-2 text-xs font-semibold ${status === item ? "bg-blue-500 text-white" : "bg-white/5 text-gray-400 hover:bg-white/10"}`}>{item}</button>)}</div></div>
-    {!requests.length ? <EmptyState icon={Coins} title={`No ${status.toLowerCase()} historical credit requests`} description="New manual credit requests cannot be submitted." /> : <div className="ss-card overflow-x-auto"><table className="ss-table"><thead><tr><th>Company</th><th>Pack</th><th>Credits</th><th>Amount</th><th>Submitted</th><th>Status</th></tr></thead><tbody>{requests.map((request) => <tr key={request.id}><td><p className="font-semibold">{request.company_name || "—"}</p><p className="text-xs text-gray-500">{request.user_email}</p></td><td><span className={`ss-chip ${statusStyle[request.status]}`}>{request.pack}</span></td><td className="font-bold text-blue-400">{request.credits}</td><td>{inr(request.amount)}</td><td className="text-gray-500">{fmtDate(request.created_at)}</td><td><span className={`ss-chip ${statusStyle[request.status]}`}>{request.status}</span></td></tr>)}</tbody></table></div>}
+  const [catalog, setCatalog] = React.useState({ enabled: false, packs: [] });
+  const [busy, setBusy] = React.useState(false);
+  const load = React.useCallback(async () => { try { const { data } = await api.get("/design-wallet/admin/catalog"); setCatalog({ enabled: Boolean(data.enabled), packs: data.packs || [] }); } catch (error) { toast.error(error?.response?.data?.detail || "Unable to load AI-credit catalogue"); } }, []);
+  React.useEffect(() => { load(); }, [load]);
+  const patch = (index, key, value) => setCatalog((current) => ({ ...current, packs: current.packs.map((pack, row) => row === index ? { ...pack, [key]: value } : pack) }));
+  const save = async () => { setBusy(true); try { const packs = catalog.packs.map((pack, index) => ({ ...pack, code: String(pack.code).trim().toUpperCase(), name: String(pack.name).trim(), credits: Number(pack.credits), price_inr: Number(pack.price_inr), display_order: Number(pack.display_order ?? index) })); await api.put("/design-wallet/admin/catalog", { enabled: catalog.enabled, packs }); toast.success("AI-credit catalogue saved"); await load(); } catch (error) { toast.error(error?.response?.data?.detail || "Catalogue could not be saved"); } finally { setBusy(false); } };
+  return <div className="space-y-5 ss-fade-in"><PageHeader title="AI Credit Purchases" subtitle="Server-side catalogue only. Changes are audited; online purchasing remains disabled until explicitly enabled." actions={<button onClick={save} disabled={busy} className="ss-action-primary"><Save className="h-4 w-4" />{busy ? "Saving…" : "Save catalogue"}</button>} />
+    <section className="ss-card p-5"><div className="flex flex-wrap items-center justify-between gap-4"><div><h2 className="font-semibold">Online credit purchases</h2><p className="mt-1 text-sm ss-muted">Enable only after reviewed prices, live Razorpay configuration and controlled test checkout.</p></div><label className="inline-flex items-center gap-3 text-sm font-semibold"><input type="checkbox" checked={catalog.enabled} onChange={(event) => setCatalog({ ...catalog, enabled: event.target.checked })} className="h-5 w-5" />{catalog.enabled ? "Enabled" : "Disabled"}</label></div></section>
+    <section className="ss-card p-5"><div className="mb-4 flex flex-wrap items-center justify-between gap-3"><div className="flex items-center gap-2"><Coins className="h-5 w-5 text-blue-500" /><div><h2 className="font-semibold">Credit packs</h2><p className="text-sm ss-muted">Price and credits are snapshotted on each payment order.</p></div></div><button onClick={() => setCatalog({ ...catalog, packs: [...catalog.packs, { ...emptyPack(), display_order: catalog.packs.length * 10 + 10 }] })} className="ss-action-secondary"><Plus className="h-4 w-4" />Add pack</button></div><div className="ss-table-wrap"><table className="ss-table"><thead><tr><th>Code</th><th>Name</th><th>Credits</th><th>INR price</th><th>Order</th><th>Active</th><th /></tr></thead><tbody>{catalog.packs.map((pack, index) => <tr key={`${pack.code}-${index}`}><td><input value={pack.code} onChange={(e) => patch(index, "code", e.target.value)} className="ss-input min-w-28" placeholder="DESIGN_50" /></td><td><input value={pack.name} onChange={(e) => patch(index, "name", e.target.value)} className="ss-input min-w-44" placeholder="50 AI credits" /></td><td><input type="number" min="1" value={pack.credits} onChange={(e) => patch(index, "credits", e.target.value)} className="ss-input w-24" /></td><td><input type="number" min="1" value={pack.price_inr} onChange={(e) => patch(index, "price_inr", e.target.value)} className="ss-input w-28" /></td><td><input type="number" min="0" value={pack.display_order} onChange={(e) => patch(index, "display_order", e.target.value)} className="ss-input w-20" /></td><td><input type="checkbox" checked={Boolean(pack.active)} onChange={(e) => patch(index, "active", e.target.checked)} /></td><td><button onClick={() => setCatalog({ ...catalog, packs: catalog.packs.filter((_, row) => row !== index) })} className="ss-action-secondary min-h-8 px-2 text-red-600" aria-label={`Remove ${pack.code || "pack"}`}><Trash2 className="h-4 w-4" /></button></td></tr>)}</tbody></table></div>{!catalog.packs.length && <p className="py-8 text-center text-sm ss-muted">No packs configured. Add only owner-approved prices.</p>}</section>
   </div>;
 }

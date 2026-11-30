@@ -75,7 +75,27 @@ class DesignWalletService:
             plan = await subscription_repository.get_plan(company_id)
             wallet = await self.initialize(company_id, plan)
 
-        return wallet
+        # ``credits`` remains the compatibility field consumed by existing web
+        # and mobile clients. Source balances are additive accounting metadata;
+        # unclassified historical credits are explicitly labelled rather than
+        # guessed as subscription or purchased credits.
+        tracked = sum(max(0, int(wallet.get(key) or 0)) for key in (
+            "subscription_credits", "purchased_credits", "trial_credits",
+            "promotional_credits", "manual_credits",
+        ))
+        available = max(0, int(wallet.get("credits") or 0))
+        return {
+            **wallet,
+            "available_credits": available,
+            "credit_breakdown": {
+                "subscription": max(0, int(wallet.get("subscription_credits") or 0)),
+                "purchased": max(0, int(wallet.get("purchased_credits") or 0)),
+                "trial": max(0, int(wallet.get("trial_credits") or 0)),
+                "promotional": max(0, int(wallet.get("promotional_credits") or 0)),
+                "manual": max(0, int(wallet.get("manual_credits") or 0)),
+                "legacy_unattributed": max(0, available - tracked),
+            },
+        }
 
     # ==========================================
 

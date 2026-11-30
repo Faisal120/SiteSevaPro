@@ -55,3 +55,44 @@ Audit date: 2026-11-25. Scope: backend, React web, `mobile`, `studio-mobile`, de
 | `mobile/flutter test` | Passed: all tests passed |
 | `studio-mobile/flutter test` | Passed: all tests passed |
 | Android release bundle | Not run: release signing credentials intentionally unavailable |
+
+## Subscription pricing follow-up — 2026-11-29
+
+| Severity | Finding | Location | Fix | Verification |
+| --- | --- | --- | --- | --- |
+| Critical | An active paid Premium or legacy `PRO` agreement could be replaced by a free Premium trial because earlier eligibility treated `PREMIUM` as trial-compatible. | `backend/services/subscription_service.py` | Paid amount/active-plan checks now reject trial activation before mutation; historical plan, expiry, payments, credits and invoices are untouched. | Targeted backend suite: 53 passed. Real-Mongo regression additions require rerun in an isolated reachable MongoDB instance. |
+| High | Trial credit allocation had no separate durable grant state after trial subscription activation. | `backend/services/subscription_service.py`, `backend/main.py` | Added leased, unique trial-credit grant and wallet/transaction marker recovery. | Static review and targeted unit tests; real-Mongo crash/concurrency test is present but unexecuted in this environment. |
+| High | The founding-members offer only discounted one payment and could not preserve three billing periods when public settings changed. | `backend/services/subscription_service.py`, `backend/services/razorpay_payment_service.py` | Added company-level commitment, three-period applied-payment tracking and terms snapshots. Later manual renewals use the earned ₹999 terms; failed/abandoned orders do not count. | Targeted suite passed; real-Mongo three-period/concurrency tests are present but blocked locally. |
+| High | A delayed captured payment after a promotion reservation had been replaced could lose financial traceability. | `backend/services/razorpay_payment_service.py` | It now becomes `REFUND_REVIEW_REQUIRED` without entitlement or credit side effects. | Real-Mongo regression test added; not run after local socket access became unavailable. |
+
+### Current unresolved verification
+
+- The full real-Mongo payment integration suite must be rerun against an isolated database before production rollout. This environment currently cannot open the previously-local MongoDB test port, so no integration test was skipped or replaced with mocks.
+- Backend catalogue enforcement is incomplete for storage quotas and several non-AI feature routes. It must be completed or accurately constrained in plan marketing before paid launch.
+- `AI_CREDIT_PACKS_JSON` is intentionally empty by default. Owner-approved pack quantities/prices, live Razorpay credentials, webhook configuration and a controlled rollout remain required before selling design credits.
+
+## Dashboard and AI-credit follow-up — 2026-11-30
+
+| Severity | Finding | Location | Fix | Verification |
+| --- | --- | --- | --- | --- |
+| High | Dashboard content was nested in a large secondary card below a sticky header, producing excessive spacing and narrow-screen overflow. | `frontend/src/layouts/DashboardLayout.jsx`, `frontend/src/index.css` | Converted to one app scroll surface and shared responsive page/table/action primitives. | Production build passed. Browser automation was unavailable for screenshot verification. |
+| High | Site list response schema omitted canonical budget/date/ledger fields even though site detail had them, causing the list to render absent end dates. | `backend/models/site.py`, `backend/services/site_service.py`, `frontend/src/pages/Sites.jsx` | List now serializes canonical date/budget fields and tenant-scoped financial ledger totals. | Backend compilation and frontend build passed; isolated Mongo route test remains required. |
+| High | AI credit packs were environment-only and lacked Super Admin catalogue control. | `backend/services/design_credit_payment_service.py`, `backend/api/design_wallet.py` | Added globally disabled-by-default database catalogue, server-side validation, immutable payment snapshots, admin configuration and audited manual adjustments. | Focused backend suite passed; real-Mongo payment tests are blocked by local socket restrictions. |
+| Medium | Payments UI labelled receipts less expenses as profit and lacked auditable correction actions. | `frontend/src/pages/Payments.jsx`, `backend/services/payment_service.py` | Relabelled as net cash balance; added tenant-scoped edit and soft-void APIs with audit records. | Production build passed. |
+
+## Final credit-payment hardening — 2026-12-01
+
+| Severity | Finding | Location | Fix | Verification |
+| --- | --- | --- | --- | --- |
+| Critical | An AI-credit payment could remain `FULFILLING` after a process crash following its guarded wallet increment, before its transaction or final payment state was written. | `backend/services/design_credit_payment_service.py` | Expired fulfilment leases now resume safely. The durable wallet payment marker prevents another increment; retries recreate only the missing transaction/final state. | New real-Mongo regression test added; execution is blocked by sandbox denial of the isolated MongoDB socket. |
+| High | A refund event received before/during fulfilment was durable but not individually committed to the payment’s refund total. | `backend/services/design_credit_payment_service.py` | Added per-provider-refund leases and payment-side refund markers. The guarded increment is recoverable after a crash, rejects cumulative overflow and moves refunds to explicit review without silently reversing credits. | New real-Mongo duplicate/overflow/pre-capture refund tests added; execution blocked as above. |
+| High | Super Admin pack edits could partially validate/write pack documents. | `backend/services/design_credit_payment_service.py`, `backend/api/design_wallet.py` | Entire request is validated before one atomic replacement of the single live catalogue document. Manual adjustments now require a unique idempotency key plus durable adjustment/transaction audit markers. | Focused Python suite: 53 passed. Real-Mongo catalogue/idempotency test added but blocked by unavailable isolated MongoDB. |
+| High | Unique idempotency protections depended on deployment startup and did not have migration preflight coverage. | `backend/main.py`, `backend/scripts/migrate_design_credit_ledger.py` | Added required unique/TTL indexes and duplicate-wallet preflight. Migration remains dry-run by default and refuses apply before mutating when duplicate wallets exist. | Static compilation passed; dry run requires an isolated or approved restore. |
+
+### 2026-12-01 verification result
+
+- `backend/venv/bin/python -m compileall -q backend`: passed.
+- Focused backend security/pricing/authentication/migration/WhatsApp suite: **53 passed, 0 failed** (10 third-party/deprecation warnings).
+- `frontend/npm test -- --watchAll=false --runInBand`: **8 passed, 0 failed**.
+- `frontend/npm run build`: passed.
+- The complete backend command recorded **53 passed, 23 errors**. All 23 are intentionally fail-closed real-Mongo integration fixtures: no `MONGO_INTEGRATION_URL` was supplied. A subsequent explicit attempt against `mongodb://127.0.0.1:27018` failed before test execution because this sandbox denies local socket connections (`PermissionError: Operation not permitted`). No production database was contacted and these tests were not replaced with mocks.

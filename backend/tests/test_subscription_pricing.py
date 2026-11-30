@@ -1,4 +1,4 @@
-from services.plan_catalog import canonical_plan, plan_details, public_plan_catalog
+from services.plan_catalog import ai_credit_pack, ai_credit_packs, canonical_plan, plan_details, public_plan_catalog
 
 
 def test_four_plan_catalogue_has_trusted_monthly_inr_and_paise_amounts():
@@ -17,3 +17,26 @@ def test_four_plan_catalogue_has_trusted_monthly_inr_and_paise_amounts():
 def test_legacy_pro_identifier_is_read_compatibly_without_rewriting_history():
     assert canonical_plan("PRO") == "PREMIUM"
     assert plan_details("PRO")["price_inr"] == 1499
+
+
+def test_ai_credit_packs_require_explicit_valid_server_configuration(monkeypatch):
+    monkeypatch.delenv("AI_CREDIT_PACKS_JSON", raising=False)
+    assert ai_credit_packs() == []
+    monkeypatch.setenv("AI_CREDIT_PACKS_JSON", '[{"code":"DESIGN_50","name":"50 credits","credits":50,"price_inr":499,"active":true},{"code":"BAD","credits":0,"price_inr":1}]')
+    assert ai_credit_pack("design_50") == {
+        "code": "DESIGN_50", "name": "50 credits", "credits": 50,
+        "price_inr": 499, "amount_paise": 49_900, "currency": "INR", "active": True,
+    }
+    assert ai_credit_pack("BAD") is None
+
+
+def test_public_catalog_route_has_no_auth_dependency():
+    # This is deliberately a route-contract check: the marketing pricing page
+    # must be usable before login, while /subscription/plans remains protected
+    # for compatibility.
+    from main import api
+
+    catalog = next(route for route in api.routes if getattr(route, "path", None) == "/api/subscription/catalog")
+    plans = next(route for route in api.routes if getattr(route, "path", None) == "/api/subscription/plans")
+    assert len(catalog.dependant.dependencies) == 0
+    assert len(plans.dependant.dependencies) == 1

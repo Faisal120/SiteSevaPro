@@ -91,29 +91,48 @@ class SubscriptionService:
         subscription = await db.subscriptions.find_one({"company_id": company_id}, {"_id": 0})
         if not subscription:
             return None
-        expiry = _as_utc(subscription.get("expires_at") or subscription.get("trial_expiry"))
-        if subscription.get("status") == "ACTIVE" and expiry and expiry <= _now():
-            if subscription.get("trial") is True or subscription.get("trial_type") == "PREMIUM":
-                # Trial expiry is a downgrade, not deletion. Project data
-                # remains in place; future creates are constrained by Free.
-                free = plan_details("FREE")
-                await db.subscriptions.update_one(
-                    {"id": subscription.get("id"), "status": "ACTIVE", "trial": True},
-                    {"$set": {
-                        "plan": "FREE", "status": "ACTIVE", "trial": False,
-                        "trial_expired_at": now_iso(), "expired_trial_plan": "PREMIUM",
-                        "max_sites": free["max_sites"], "max_supervisors": free["max_supervisors"],
-                        "storage_gb": free["storage_gb"], "updated_at": now_iso(),
-                    }, "$unset": {"expires_at": "", "trial_expiry": ""}},
-                )
-                subscription = await db.subscriptions.find_one({"company_id": company_id}, {"_id": 0})
-            else:
+        is_trial = subscription.get("trial") is True or subscription.get("trial_type") == "PREMIUM"
+        expiry_value = subscription.get("trial_expiry") if is_trial else subscription.get("expires_at")
+        expiry = _as_utc(expiry_value)
+        # A malformed trial expiry must never leave a temporary Premium
+        # entitlement alive forever. Paid subscriptions are preserved on an
+        # unparseable legacy expiry because we cannot safely infer a date.
+        if subscription.get("status") == "ACTIVE" and is_trial and (not expiry or expiry <= _now()):
+            await self._downgrade_expired_trial(subscription, invalid_expiry=not bool(expiry))
+            subscription = await db.subscriptions.find_one({"company_id": company_id}, {"_id": 0})
+        elif subscription.get("status") == "ACTIVE" and expiry and expiry <= _now():
+            if not is_trial:
                 await db.subscriptions.update_one(
                     {"id": subscription.get("id"), "status": "ACTIVE"},
                     {"$set": {"status": "EXPIRED", "expired_at": now_iso()}},
                 )
                 subscription["status"] = "EXPIRED"
         return subscription
+
+    async def _downgrade_expired_trial(self, subscription: dict, *, invalid_expiry: bool = False) -> None:
+        """Atomically move an expired trial to Free without deleting data."""
+        free = plan_details("FREE")
+        update = {
+            "$set": {
+                "plan": "FREE", "status": "ACTIVE", "trial": False,
+                "trial_expired_at": now_iso(), "expired_trial_plan": canonical_plan(subscription.get("plan")),
+                "max_sites": free["max_sites"], "max_supervisors": free["max_supervisors"],
+                "storage_gb": free["storage_gb"], "updated_at": now_iso(),
+            },
+            "$unset": {"expires_at": "", "trial_expiry": ""},
+        }
+        if invalid_expiry:
+            update["$set"]["trial_expiry_invalid"] = True
+        await db.subscriptions.update_one(
+            # effective_subscription intentionally omits Mongo's internal id
+            # from the returned document.  Company + active trial is the
+            # durable public identity and keeps the expiry downgrade safe for
+            # both legacy and new subscription records.
+            {
+                "company_id": subscription["company_id"], "status": "ACTIVE",
+                "$or": [{"trial": True}, {"trial_type": "PREMIUM"}],
+            }, update,
+        )
 
     async def plan_for_company(self, company_id: str) -> str:
         subscription = await self.effective_subscription(company_id)
@@ -163,10 +182,17 @@ class SubscriptionService:
         if not settings["enabled"]:
             raise HTTPException(409, "Premium trial is not currently available")
         existing = await self.effective_subscription(company_id)
+        if existing and self._is_active_paid_subscription(existing):
+            raise HTTPException(409, "An active paid subscription cannot be replaced with a trial")
         if existing and existing.get("premium_trial_used_at"):
+            # A retry must resume a partial credit grant, not overwrite the
+            # current entitlement or issue a second trial.
+            if (
+                existing.get("trial") is True
+                or canonical_plan(existing.get("expired_trial_plan")) == "PREMIUM"
+            ) and int(existing.get("amount") or 0) == 0:
+                await self._apply_trial_credits(existing, settings)
             raise HTTPException(409, "This company has already used its Premium trial")
-        if existing and canonical_plan(existing.get("plan")) not in {"FREE", "PREMIUM"}:
-            raise HTTPException(409, "A paid subscription cannot be replaced with a trial")
         now = _now()
         expires = now + timedelta(days=settings["days"])
         premium = plan_details("PREMIUM")
@@ -178,7 +204,15 @@ class SubscriptionService:
             "max_sites": premium["max_sites"], "max_supervisors": premium["max_supervisors"],
             "storage_gb": premium["storage_gb"], "amount": 0, "updated_at": now_iso(),
         }
-        filter_query = {"company_id": company_id, "premium_trial_used_at": {"$exists": False}}
+        filter_query = {
+            "company_id": company_id,
+            "premium_trial_used_at": {"$exists": False},
+            "$or": [
+                {"status": {"$ne": "ACTIVE"}},
+                {"plan": {"$in": ["FREE", None]}},
+                {"trial": True},
+            ],
+        }
         try:
             result = await db.subscriptions.find_one_and_update(
                 filter_query, {"$set": record, "$setOnInsert": {"created_at": now_iso()}},
@@ -188,35 +222,123 @@ class SubscriptionService:
             raise HTTPException(409, "This company has already used its Premium trial") from error
         if not result:
             raise HTTPException(409, "This company has already used its Premium trial")
-        # Trial design credits have their own durable marker and never reset an
-        # existing wallet balance.
-        marker = f"premium-trial:{company_id}"
-        wallet = await db.design_wallets.find_one_and_update(
-            {"company_id": company_id, "subscription_credit_grant_ids": {"$ne": marker}},
-            {"$inc": {"credits": settings["ai_credits"]}, "$addToSet": {"subscription_credit_grant_ids": marker}, "$set": {"updated_at": now_iso()}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if wallet is None:
-            try:
-                await db.design_wallets.insert_one({"company_id": company_id, "credits": settings["ai_credits"], "subscription_credit_grant_ids": [marker], "created_at": now_iso(), "updated_at": now_iso()})
-            except DuplicateKeyError:
-                # Another worker created the wallet.  The durable marker is
-                # checked before incrementing so this cannot double-grant.
-                await db.design_wallets.update_one(
-                    {"company_id": company_id, "subscription_credit_grant_ids": {"$ne": marker}},
-                    {"$inc": {"credits": settings["ai_credits"]}, "$addToSet": {"subscription_credit_grant_ids": marker}, "$set": {"updated_at": now_iso()}},
-                )
+        await self._apply_trial_credits(result, settings)
         return {key: value for key, value in result.items() if key != "_id"}
 
-    async def reserve_founding_offer(self, company_id: str, payment_id: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _is_active_paid_subscription(subscription: dict) -> bool:
+        if subscription.get("status") != "ACTIVE":
+            return False
+        # A legacy record may have a stale trial flag. A positive amount is
+        # authoritative evidence of a paid agreement and must not be replaced.
+        if int(subscription.get("amount") or 0) > 0:
+            return True
+        if subscription.get("trial") is True:
+            return False
+        return canonical_plan(subscription.get("plan")) in {"STARTER", "PREMIUM", "ENTERPRISE"}
+
+    async def _apply_trial_credits(self, subscription: dict, settings: dict) -> None:
+        """Recoverable, payment-style exactly-once trial credit grant."""
+        marker = f"premium-trial:{subscription['company_id']}"
+        grants = db.premium_trial_credit_grants
+        try:
+            await grants.insert_one({"trial_marker": marker, "company_id": subscription["company_id"], "credits": settings["ai_credits"], "status": "PENDING", "created_at": now_iso()})
+        except DuplicateKeyError:
+            pass
+        grant = await grants.find_one_and_update(
+            {"trial_marker": marker, "$or": [{"status": {"$in": ["PENDING", "FAILED"]}}, {"status": "PROCESSING", "lease_expires_at": {"$lte": _now()}}]},
+            {"$set": {"status": "PROCESSING", "lease_expires_at": _now() + timedelta(seconds=300), "processing_at": now_iso()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not grant:
+            current = await grants.find_one({"trial_marker": marker}, {"_id": 0}) or {}
+            if current.get("status") == "APPLIED":
+                return
+            raise HTTPException(503, "Premium trial credit grant is in progress")
+        try:
+            wallet_result = await db.design_wallets.update_one(
+                {"company_id": subscription["company_id"], "subscription_credit_grant_ids": {"$ne": marker}},
+                {"$inc": {"credits": settings["ai_credits"], "trial_credits": settings["ai_credits"]}, "$addToSet": {"subscription_credit_grant_ids": marker}, "$set": {"updated_at": now_iso()}},
+            )
+            if wallet_result.matched_count != 1:
+                wallet = await db.design_wallets.find_one({"company_id": subscription["company_id"], "subscription_credit_grant_ids": marker}, {"_id": 1})
+                if not wallet:
+                    try:
+                        await db.design_wallets.insert_one({"company_id": subscription["company_id"], "credits": settings["ai_credits"], "trial_credits": settings["ai_credits"], "subscription_credit_grant_ids": [marker], "created_at": now_iso(), "updated_at": now_iso()})
+                    except DuplicateKeyError:
+                        # Retry once with the same durable marker after an
+                        # independent wallet initializer wins the race.
+                        await db.design_wallets.update_one(
+                            {"company_id": subscription["company_id"], "subscription_credit_grant_ids": {"$ne": marker}},
+                            {"$inc": {"credits": settings["ai_credits"], "trial_credits": settings["ai_credits"]}, "$addToSet": {"subscription_credit_grant_ids": marker}, "$set": {"updated_at": now_iso()}},
+                        )
+            await db.design_transactions.update_one(
+                {"premium_trial_marker": marker},
+                {"$setOnInsert": {"id": new_id(), "company_id": subscription["company_id"], "credits": settings["ai_credits"], "type": "TRIAL", "description": "Premium trial design credits", "premium_trial_marker": marker, "created_at": now_iso()}},
+                upsert=True,
+            )
+            await grants.update_one({"trial_marker": marker}, {"$set": {"status": "APPLIED", "applied_at": now_iso()}, "$unset": {"lease_expires_at": ""}})
+        except Exception:
+            await grants.update_one({"trial_marker": marker, "status": "PROCESSING"}, {"$set": {"status": "FAILED", "failed_at": now_iso()}, "$unset": {"lease_expires_at": ""}})
+            raise
+
+    async def reserve_founding_offer(self, company_id: str, payment_id: str, *, requested: bool) -> dict[str, Any] | None:
+        """Reserve a specific promotional billing period for a company.
+
+        A redeemed slot is a durable company commitment. Its snapshotted terms
+        remain valid even if an administrator later disables or edits the
+        public offer. A pending period can be replaced after checkout expiry;
+        a delayed capture for that replaced payment is explicitly sent to
+        refund review by the fulfiller rather than silently lost.
+        """
         settings = (await self.commercial_settings())["founding_offer"]
-        if not settings["enabled"] or not settings["max_redemptions"]:
-            return None
-        if await db.founding_offer_slots.find_one({"company_id": company_id, "status": "REDEEMED"}, {"_id": 1}):
+        now = _now()
+        membership = await db.founding_offer_slots.find_one(
+            {"company_id": company_id, "status": "REDEEMED"},
+        )
+        if membership:
+            total_periods = int(membership.get("billing_periods") or 3)
+            redeemed_periods = int(membership.get("promotion_periods_redeemed") or 1)
+            if redeemed_periods >= total_periods:
+                return None
+            pending_id = membership.get("pending_payment_id")
+            pending_expiry = membership.get("pending_expires_at")
+            if pending_id and pending_id != payment_id and isinstance(pending_expiry, datetime) and pending_expiry > now:
+                return None
+            # Claim the next paid period. The conditional query prevents two
+            # browser tabs from reserving the same company-period.
+            claimed = await db.founding_offer_slots.find_one_and_update(
+                {
+                    "_id": membership["_id"], "status": "REDEEMED",
+                    "promotion_periods_redeemed": redeemed_periods,
+                    "$or": [
+                        {"pending_payment_id": {"$exists": False}},
+                        {"pending_payment_id": payment_id},
+                        {"pending_expires_at": {"$lte": now}},
+                    ],
+                },
+                {"$set": {
+                    "pending_payment_id": payment_id,
+                    "pending_period": redeemed_periods + 1,
+                    "pending_expires_at": now + timedelta(minutes=int(membership.get("reservation_minutes") or settings["reservation_minutes"])),
+                    "updated_at": now_iso(),
+                }},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not claimed:
+                return None
+            return {
+                "slot_id": claimed["id"], "price_inr": int(claimed.get("price_inr") or 999),
+                "billing_periods": total_periods, "period": redeemed_periods + 1,
+                "membership": True,
+            }
+
+        # First-period eligibility is never inferred from the UI. Only an
+        # explicit Claim Launch Offer request can create a new membership.
+        if not requested or not settings["enabled"] or not settings["max_redemptions"]:
             return None
         if await db.founding_offer_slots.find_one(
-            {"company_id": company_id, "status": "RESERVED", "expires_at": {"$gt": _now()}},
-            {"_id": 1},
+            {"company_id": company_id, "status": "RESERVED", "expires_at": {"$gt": now}}, {"_id": 1},
         ):
             return None
         if await db.subscription_payments.find_one(
@@ -226,8 +348,23 @@ class SubscriptionService:
             # The launch offer is for a company's first paid subscription,
             # never a discounted renewal or retry after an older purchase.
             return None
-        now = _now()
         expiry = now + timedelta(minutes=settings["reservation_minutes"])
+        # A separate company claim has a unique index. It closes the race
+        # where two simultaneous first-offer requests could otherwise each
+        # acquire a different numbered slot before either slot is visible.
+        try:
+            company_claim = await db.founding_offer_company_claims.find_one_and_update(
+                {"company_id": company_id, "$or": [
+                    {"status": {"$exists": False}}, {"status": "AVAILABLE"},
+                    {"status": "RESERVED", "expires_at": {"$lte": now}},
+                ]},
+                {"$set": {"company_id": company_id, "payment_id": payment_id, "status": "RESERVED", "expires_at": expiry, "updated_at": now_iso()}},
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            return None
+        if not company_claim or company_claim.get("payment_id") != payment_id:
+            return None
         # A bounded number of deterministic slots gives us an atomic capacity
         # guard even on standalone Mongo deployments without transactions.
         for slot_number in range(1, settings["max_redemptions"] + 1):
@@ -238,7 +375,16 @@ class SubscriptionService:
                         {"status": {"$exists": False}}, {"status": "AVAILABLE"},
                         {"status": "RESERVED", "expires_at": {"$lte": now}},
                     ]},
-                    {"$set": {"id": slot_id, "slot_number": slot_number, "status": "RESERVED", "company_id": company_id, "payment_id": payment_id, "reserved_at": now, "expires_at": expiry, "updated_at": now_iso()}},
+                    {"$set": {
+                        "id": slot_id, "slot_number": slot_number, "status": "RESERVED",
+                        "company_id": company_id, "payment_id": payment_id, "reserved_at": now,
+                        "expires_at": expiry, "updated_at": now_iso(),
+                        # Snapshot commercial terms so later admin edits do
+                        # not alter already-reserved/redeemed commitments.
+                        "price_inr": int(settings["price_inr"]), "billing_periods": int(settings["billing_periods"]),
+                        "reservation_minutes": int(settings["reservation_minutes"]),
+                        "regular_price_inr": plan_details("PREMIUM")["price_inr"],
+                    }},
                     upsert=True, return_document=ReturnDocument.AFTER,
                 )
             except DuplicateKeyError:
@@ -247,33 +393,67 @@ class SubscriptionService:
                 # continue to the next bounded slot.
                 continue
             if slot and slot.get("company_id") == company_id and slot.get("payment_id") == payment_id:
-                return {"slot_id": slot_id, "price_inr": settings["price_inr"], "billing_periods": settings["billing_periods"]}
+                await db.founding_offer_company_claims.update_one(
+                    {"company_id": company_id, "payment_id": payment_id},
+                    {"$set": {"slot_id": slot_id, "updated_at": now_iso()}},
+                )
+                return {"slot_id": slot_id, "price_inr": settings["price_inr"], "billing_periods": settings["billing_periods"], "period": 1, "membership": False}
+        await db.founding_offer_company_claims.update_one(
+            {"company_id": company_id, "payment_id": payment_id, "status": "RESERVED"},
+            {"$set": {"status": "AVAILABLE", "updated_at": now_iso()}, "$unset": {"payment_id": "", "expires_at": ""}},
+        )
         return None
 
     async def release_founding_offer(self, promotion: dict | None, payment_id: str) -> None:
         if not promotion or not promotion.get("slot_id"):
             return
-        await db.founding_offer_slots.update_one(
-            {"id": promotion["slot_id"], "payment_id": payment_id, "status": "RESERVED"},
-            {"$set": {"status": "AVAILABLE", "released_at": now_iso()}, "$unset": {"company_id": "", "payment_id": "", "expires_at": ""}},
-        )
+        if promotion.get("membership"):
+            await db.founding_offer_slots.update_one(
+                {"id": promotion["slot_id"], "pending_payment_id": payment_id, "status": "REDEEMED"},
+                {"$unset": {"pending_payment_id": "", "pending_period": "", "pending_expires_at": ""}, "$set": {"updated_at": now_iso()}},
+            )
+        else:
+            await db.founding_offer_slots.update_one(
+                {"id": promotion["slot_id"], "payment_id": payment_id, "status": "RESERVED"},
+                {"$set": {"status": "AVAILABLE", "released_at": now_iso()}, "$unset": {"company_id": "", "payment_id": "", "expires_at": ""}},
+            )
+            await db.founding_offer_company_claims.update_one(
+                {"payment_id": payment_id, "status": "RESERVED"},
+                {"$set": {"status": "AVAILABLE", "updated_at": now_iso()}, "$unset": {"payment_id": "", "expires_at": ""}},
+            )
 
     async def redeem_founding_offer(self, payment: dict) -> bool:
         promotion = payment.get("promotion") or {}
         slot_id = promotion.get("slot_id")
         if not slot_id:
             return False
-        updated = await db.founding_offer_slots.find_one_and_update(
-            {"id": slot_id, "company_id": payment["company_id"], "payment_id": payment["id"], "status": "RESERVED"},
-            {"$set": {"status": "REDEEMED", "redeemed_at": now_iso(), "expires_at": None}},
-            return_document=ReturnDocument.AFTER,
-        )
+        if promotion.get("membership"):
+            updated = await db.founding_offer_slots.find_one_and_update(
+                {
+                    "id": slot_id, "company_id": payment["company_id"], "status": "REDEEMED",
+                    "pending_payment_id": payment["id"], "promotion_applied_payment_ids": {"$ne": payment["id"]},
+                    "$expr": {"$lt": [{"$ifNull": ["$promotion_periods_redeemed", 1]}, {"$ifNull": ["$billing_periods", 3]}]},
+                },
+                {"$inc": {"promotion_periods_redeemed": 1}, "$addToSet": {"promotion_applied_payment_ids": payment["id"]}, "$set": {"updated_at": now_iso(), "last_redeemed_at": now_iso()}, "$unset": {"pending_payment_id": "", "pending_period": "", "pending_expires_at": ""}},
+                return_document=ReturnDocument.AFTER,
+            )
+        else:
+            updated = await db.founding_offer_slots.find_one_and_update(
+                {"id": slot_id, "company_id": payment["company_id"], "payment_id": payment["id"], "status": "RESERVED"},
+                {"$set": {"status": "REDEEMED", "redeemed_at": now_iso(), "expires_at": None, "promotion_periods_redeemed": 1, "promotion_applied_payment_ids": [payment["id"]], "membership_started_at": now_iso()}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if updated:
+                await db.founding_offer_company_claims.update_one(
+                    {"company_id": payment["company_id"], "payment_id": payment["id"], "status": "RESERVED"},
+                    {"$set": {"status": "REDEEMED", "slot_id": slot_id, "updated_at": now_iso()}, "$unset": {"expires_at": ""}},
+                )
         if updated:
             return True
         existing = await db.founding_offer_slots.find_one({"id": slot_id}, {"_id": 0})
-        if existing and existing.get("status") == "REDEEMED" and existing.get("payment_id") == payment["id"]:
+        if existing and existing.get("status") == "REDEEMED" and payment["id"] in existing.get("promotion_applied_payment_ids", []):
             return True
-        raise HTTPException(409, "Founding offer reservation is no longer available")
+        raise HTTPException(409, "Founding offer reservation expired or was replaced; captured payment requires refund review")
 
 
 subscription_service = SubscriptionService()

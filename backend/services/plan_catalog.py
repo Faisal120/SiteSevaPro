@@ -7,6 +7,8 @@ instead of deciding prices, limits, or feature access themselves.
 from __future__ import annotations
 
 import os
+import json
+import re
 from copy import deepcopy
 from typing import Any
 
@@ -194,3 +196,48 @@ def founding_offer_defaults() -> dict[str, Any]:
         "billing_periods": _int("FOUNDING_OFFER_BILLING_PERIODS", 3),
         "reservation_minutes": _int("FOUNDING_OFFER_RESERVATION_MINUTES", 60),
     }
+
+
+def ai_credit_packs() -> list[dict[str, Any]]:
+    """Return owner-configured one-time credit packs.
+
+    There is intentionally no guessed commercial default. Set
+    ``AI_CREDIT_PACKS_JSON`` on the server after the owner approves credits and
+    INR prices; malformed or absent configuration exposes no purchasable pack.
+    """
+    raw = os.getenv("AI_CREDIT_PACKS_JSON", "").strip()
+    if not raw:
+        return []
+    try:
+        configured = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(configured, list):
+        return []
+    packs: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in configured:
+        if not isinstance(item, dict):
+            continue
+        code = str(item.get("code") or "").upper().strip()
+        if not re.fullmatch(r"[A-Z0-9_]{3,40}", code) or code in seen:
+            continue
+        credits, price = item.get("credits"), item.get("price_inr")
+        if not isinstance(credits, int) or not isinstance(price, int) or credits <= 0 or price <= 0:
+            continue
+        seen.add(code)
+        packs.append({
+            "code": code,
+            "name": str(item.get("name") or f"{credits} AI design credits")[:80],
+            "credits": credits,
+            "price_inr": price,
+            "amount_paise": price * 100,
+            "currency": "INR",
+            "active": bool(item.get("active", True)),
+        })
+    return packs
+
+
+def ai_credit_pack(code: str | None) -> dict[str, Any] | None:
+    target = str(code or "").upper().strip()
+    return next((pack for pack in ai_credit_packs() if pack["code"] == target and pack["active"]), None)

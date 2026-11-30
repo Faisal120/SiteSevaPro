@@ -1,9 +1,10 @@
 import React from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { Building2, Plus, MapPin, Calendar, IndianRupee, X } from "lucide-react";
+import { Building2, Plus, MapPin, LayoutGrid, List, Search, Eye } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { SectionTitle, Chip, EmptyState } from "@/components/dashboard/Primitives";
+import { Chip, EmptyState } from "@/components/dashboard/Primitives";
+import PageHeader from "@/components/common/PageHeader";
 import { inr, fmtDate, SITE_STATUS_COLOR } from "@/lib/constants";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -18,88 +19,33 @@ export default function Sites() {
   const [loading, setLoading] = React.useState(true);
   const [open, setOpen] = React.useState(false);
   const [filter, setFilter] = React.useState("ALL");
+  const [query, setQuery] = React.useState("");
+  const [view, setView] = React.useState("grid");
 
   const load = async () => {
     setLoading(true);
-    const { data } = await api.get("/sites");
-    setSites(data);
-
-    setLoading(false);
+    try { const { data } = await api.get("/sites"); setSites(data || []); }
+    catch (error) { toast.error(error?.response?.data?.detail || "Unable to load sites"); }
+    finally { setLoading(false); }
   };
   React.useEffect(() => { load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
   React.useEffect(() => {
     if (new URLSearchParams(location.search).get("create") === "1" && user?.role === "CONTRACTOR") setOpen(true);
   }, [location.search, user?.role]);
 
-  const filtered = sites.filter((s) => filter === "ALL" || s.status === filter);
+  const filtered = sites.filter((site) => (
+    (filter === "ALL" || site.status === filter)
+    && `${site.name || ""} ${site.location || ""} ${(site.supervisor_names || []).join(" ")}`.toLowerCase().includes(query.trim().toLowerCase())
+  ));
 
   return (
     <div className="space-y-6 ss-fade-in">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-3xl font-extrabold tracking-tight">Sites</h1>
-          <p className="text-sm text-gray-500 mt-1">All your construction projects in one view.</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Select value={filter} onValueChange={setFilter}>
-            <SelectTrigger className="w-40" data-testid="sites-filter"><SelectValue /></SelectTrigger>
-            <SelectContent
-              className="
-    bg-[#161618]
-    border-[#30323a]
-    text-white
-    rounded-xl
-    shadow-2xl
-  "
-            >
-              <SelectItem
-                className="
-    text-gray-100
-    focus:bg-blue-600
-    focus:text-white
-    data-[state=checked]:bg-blue-600
-    data-[state=checked]:text-white
-  "
-                value="ALL">All</SelectItem>
-              <SelectItem className="
-    text-gray-100
-    focus:bg-blue-600
-    focus:text-white
-    data-[state=checked]:bg-blue-600
-    data-[state=checked]:text-white
-  " value="ACTIVE">Active</SelectItem>
-              <SelectItem className="
-    text-gray-100
-    focus:bg-blue-600
-    focus:text-white
-    data-[state=checked]:bg-blue-600
-    data-[state=checked]:text-white
-  " value="PLANNING">Planning</SelectItem>
-              <SelectItem className="
-    text-gray-100
-    focus:bg-blue-600
-    focus:text-white
-    data-[state=checked]:bg-blue-600
-    data-[state=checked]:text-white
-  " value="ON_HOLD">On Hold</SelectItem>
-              <SelectItem className="
-    text-gray-100
-    focus:bg-blue-600
-    focus:text-white
-    data-[state=checked]:bg-blue-600
-    data-[state=checked]:text-white
-  " value="COMPLETED">Completed</SelectItem>
-            </SelectContent>
-          </Select>
-          {user.role === "CONTRACTOR" && (
-            <Dialog open={open} onOpenChange={setOpen}>
-              <DialogTrigger asChild>
-                <button className="ss-btn-accent" data-testid="sites-new"><Plus className="h-4 w-4" /> New Site</button>
-              </DialogTrigger>
-              <SiteForm onDone={() => { setOpen(false); load(); }} />
-            </Dialog>
-          )}
-        </div>
+      <PageHeader title="Sites" subtitle="Construction projects, current progress and real ledger totals." actions={user.role === "CONTRACTOR" && <Dialog open={open} onOpenChange={setOpen}><DialogTrigger asChild><button className="ss-action-primary" data-testid="sites-new"><Plus className="h-4 w-4" />New Site</button></DialogTrigger><SiteForm onDone={() => { setOpen(false); load(); }} /></Dialog>} />
+
+      <div className="ss-toolbar">
+        <label className="relative grow sm:min-w-[220px]"><Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" /><input aria-label="Search sites" value={query} onChange={(event) => setQuery(event.target.value)} className="ss-input w-full pl-9" placeholder="Search site, location or supervisor" /></label>
+        <Select value={filter} onValueChange={setFilter}><SelectTrigger className="w-full sm:w-40" data-testid="sites-filter"><SelectValue /></SelectTrigger><SelectContent className="z-[70]">{["ALL", "ACTIVE", "PLANNING", "ON_HOLD", "COMPLETED"].map((status) => <SelectItem key={status} value={status}>{status === "ALL" ? "All statuses" : status.replace("_", " ")}</SelectItem>)}</SelectContent></Select>
+        <div className="flex rounded-lg border border-slate-300 p-1 dark:border-slate-600"><button aria-label="Grid view" onClick={() => setView("grid")} className={`rounded p-2 ${view === "grid" ? "bg-blue-600 text-white" : "text-slate-500"}`}><LayoutGrid className="h-4 w-4" /></button><button aria-label="List view" onClick={() => setView("list")} className={`rounded p-2 ${view === "list" ? "bg-blue-600 text-white" : "text-slate-500"}`}><List className="h-4 w-4" /></button></div>
       </div>
 
       {loading ? (
@@ -112,26 +58,16 @@ export default function Sites() {
           action={user.role === "CONTRACTOR" ? <button onClick={() => setOpen(true)} className="ss-btn-accent"><Plus className="h-4 w-4" /> Create site</button> : null}
         />
       ) : (
-        <div className="grid md:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div className={view === "grid" ? "grid gap-4 sm:grid-cols-2 xl:grid-cols-3" : "grid gap-3"}>
           {filtered.map((s) => (
-            <button key={s.id} onClick={() => nav(`/app/sites/${s.id}`)} className="ss-card text-left overflow-hidden hover:-translate-y-1" data-testid={`site-card-${s.id}`}>
-              <div className="h-32 bg-gradient-to-br from-[#111214] via-[#172554] to-[#1e3a8a] relative">
+            <article key={s.id} className={`ss-card group overflow-hidden text-left ${view === "list" ? "sm:flex" : ""}`} data-testid={`site-card-${s.id}`}>
+              <div className={`relative shrink-0 bg-gradient-to-br from-[#111214] via-[#172554] to-[#1e3a8a] ${view === "list" ? "h-32 sm:w-52" : "h-28"}`}>
                 {(s.cover_image || s.cover_photo_url || s.image_url) ? <img src={s.cover_image || s.cover_photo_url || s.image_url} alt={s.name} className="w-full h-full object-cover opacity-80" /> : <div className="flex h-full items-end p-5"><span className="font-display text-3xl font-extrabold text-white/90">{s.name?.slice(0, 1)?.toUpperCase() || "S"}</span></div>}
                 <Chip className={`${SITE_STATUS_COLOR[s.status]} absolute top-3 right-3`}>{s.status}</Chip>
               </div>
-              <div className="p-5">
-                <h3 className="font-display font-bold text-lg truncate">{s.name}</h3>
-                <p className="text-xs text-gray-500 flex items-center gap-1 mt-1"><MapPin className="h-3 w-3" /> {s.location}</p>
-                <div className="grid grid-cols-2 gap-3 mt-4 text-xs">
-                  <div>
-                    <div className="text-gray-500">Budget</div>
-                    <div className="font-bold text-[#171717]">{inr(s.budget ?? s.total_budget ?? s.estimated_budget ?? 0)}</div>
-                  </div>
-                  <div>
-                    <div className="text-gray-500">End Date</div>
-                    <div className="font-bold text-[#171717]">{fmtDate(s.end_date || s.expected_completion_date || s.target_date)}</div>
-                  </div>
-                </div>
+                <div className="min-w-0 flex-1 p-4">
+                <div className="flex gap-3"><div className="min-w-0 flex-1"><h3 className="font-display text-lg font-bold truncate">{s.name}</h3><p className="mt-1 flex items-center gap-1 truncate text-xs text-slate-500 dark:text-slate-300"><MapPin className="h-3 w-3" />{s.location || "Location not recorded"}</p></div><div className="flex shrink-0 gap-1"><button onClick={() => nav(`/app/sites/${s.id}`)} className="ss-action-secondary min-h-8 px-2" title="View site"><Eye className="h-4 w-4" /></button></div></div>
+                <div className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4"><Metric label="Budget" value={s.budget == null ? "—" : inr(s.budget)} /><Metric label="Start" value={fmtDate(s.start_date)} /><Metric label="End" value={fmtDate(s.end_date)} /><Metric label="Supervisor" value={(s.supervisor_names || []).join(", ") || "Unassigned"} /><Metric label="Receipts" value={inr(s.total_client_receipts)} /><Metric label="Expenses" value={inr(s.total_expenses)} /><Metric label="Net cash balance" value={inr(s.net_cash_balance)} /></div>
                 <div className="mt-4">
                   <div className="flex items-center justify-between text-xs">
                     <span className="text-gray-500">Progress</span>
@@ -142,13 +78,15 @@ export default function Sites() {
                   </div>
                 </div>
               </div>
-            </button>
+            </article>
           ))}
         </div>
       )}
     </div>
   );
 }
+
+function Metric({ label, value }) { return <div><p className="text-slate-500 dark:text-slate-300">{label}</p><p className="truncate font-semibold text-slate-900 dark:text-white" title={String(value)}>{value}</p></div>; }
 
 function SiteForm({ onDone }) {
   const [f, setF] = React.useState({

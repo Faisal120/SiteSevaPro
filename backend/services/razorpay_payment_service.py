@@ -64,11 +64,16 @@ class RazorpayPaymentService:
         details = plan_details(plan)
         payment_id = new_id()
         promotion = None
-        if founding_offer:
-            if plan != "PREMIUM":
-                raise HTTPException(400, "The Founding Members offer applies only to Premium")
-            promotion = await subscription_service.reserve_founding_offer(user["company_id"], payment_id)
-            if not promotion:
+        if founding_offer and plan != "PREMIUM":
+            raise HTTPException(400, "The Founding Members offer applies only to Premium")
+        if plan == "PREMIUM":
+            # Existing Founding Members receive their remaining discounted
+            # periods without relying on a client flag. New membership still
+            # requires an explicit Claim Launch Offer request.
+            promotion = await subscription_service.reserve_founding_offer(
+                user["company_id"], payment_id, requested=founding_offer,
+            )
+            if founding_offer and not promotion:
                 raise HTTPException(409, "The Founding Members offer is no longer available for this account")
         amount = int((promotion or {}).get("price_inr", details["price"]))
         if amount <= 0:
@@ -86,6 +91,7 @@ class RazorpayPaymentService:
             payment["promotion"] = {
                 "code": "FOUNDING_PREMIUM", "slot_id": promotion["slot_id"],
                 "price_inr": amount, "billing_periods": promotion["billing_periods"],
+                "period": promotion["period"], "membership": promotion["membership"],
             }
             payment["promotion_code"] = "FOUNDING_PREMIUM"
         try:
@@ -326,7 +332,7 @@ class RazorpayPaymentService:
         await design_wallet_service.balance(payment["company_id"])
         wallet_result = await db.design_wallets.update_one(
             {"company_id": payment["company_id"], "subscription_credit_grant_ids": {"$ne": payment["id"]}},
-            {"$inc": {"credits": details["monthly_design_credits"]}, "$addToSet": {"subscription_credit_grant_ids": payment["id"]}, "$set": {"updated_at": now_iso()}},
+            {"$inc": {"credits": details["monthly_design_credits"], "subscription_credits": details["monthly_design_credits"]}, "$addToSet": {"subscription_credit_grant_ids": payment["id"]}, "$set": {"updated_at": now_iso()}},
         )
         if wallet_result.matched_count != 1:
             # The process may have died after the atomic wallet increment but
@@ -374,7 +380,22 @@ class RazorpayPaymentService:
                 # Redeem before subscription/credit side effects. The slot is
                 # an idempotent durable capacity claim, so a crash can resume
                 # without allowing an eleventh discounted fulfilment.
-                await subscription_service.redeem_founding_offer(payment)
+                try:
+                    await subscription_service.redeem_founding_offer(payment)
+                except HTTPException as error:
+                    if error.status_code != 409:
+                        raise
+                    # A delayed capture may arrive after a customer abandoned
+                    # checkout and a replacement period was reserved. Do not
+                    # lose the captured payment or apply an unearned fourth
+                    # discount; make the operator-visible refund review state
+                    # durable and leave all entitlement/credit state intact.
+                    review = await db.subscription_payments.find_one_and_update(
+                        {"id": payment["id"], "fulfilment_lease_id": lease_id, "status": "FULFILLING"},
+                        {"$set": {"status": "REFUND_REVIEW_REQUIRED", "refund_review_reason": "PROMOTION_RESERVATION_UNAVAILABLE", "refund_review_at": now_iso()}, "$unset": {"fulfilment_lease_id": "", "fulfilment_lease_expires_at": ""}},
+                        return_document=ReturnDocument.AFTER,
+                    )
+                    return {"status": "REFUND_REVIEW_REQUIRED", "payment": _safe_payment(review or payment), "idempotent": False}
             subscription = await self._apply_subscription(payment)
             await self._apply_credits(payment)
             await db.users.update_many({"company_id": payment["company_id"], "role": "CONTRACTOR"}, {"$set": {"plan": payment["plan"], "updated_at": now_iso()}})

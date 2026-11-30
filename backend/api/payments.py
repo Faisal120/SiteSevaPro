@@ -5,15 +5,17 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from core import (
+    db,
     get_current_user,
     require_roles,
 )
 
-from models.payment import PaymentIn
+from models.payment import PaymentIn, PaymentUpdateIn, PaymentVoidIn
 
 from services.payment_service import payment_service
 from services.razorpay_payment_service import razorpay_payment_service
 from services.razorpay_service import razorpay_gateway
+from services.design_credit_payment_service import design_credit_payment_service
 
 
 router = APIRouter(
@@ -111,6 +113,20 @@ async def admin_subscription_payments(
     })
 
 
+@router.get("/admin/design-credits")
+async def admin_design_credit_payments(
+    status: str | None = None,
+    _: dict = Depends(require_roles("SUPER_ADMIN")),
+):
+    query = {"status": status} if status else {}
+    rows = await db.design_credit_payments.find(
+        query,
+        {"_id": 0, "provider_signature": 0, "provider_payload": 0},
+    ).sort("created_at", -1).limit(500).to_list(500)
+    fields = ("id", "company_id", "user_id", "pack_code", "credits", "amount", "amount_paise", "currency", "status", "created_at", "captured_at", "razorpay_order_id", "razorpay_payment_id", "payment_method", "refund_status", "refund_amount_paise", "refund_count", "receipt_number")
+    return [{field: row[field] for field in fields if row.get(field) is not None} for row in rows]
+
+
 @router.post("/admin/subscriptions/reconcile-pending")
 async def reconcile_pending_subscription_payments(
     _: dict = Depends(require_roles("SUPER_ADMIN")),
@@ -139,6 +155,11 @@ async def razorpay_webhook(
     # Razorpay's event id header is preferred. A hash gives deterministic
     # replay protection on integrations that do not send it.
     event_id = event_header_id or hashlib.sha256(raw_body).hexdigest()
+    # Subscription and design-credit orders have distinct durable event stores
+    # and fulfilment markers. Determine ownership only after the signed raw
+    # webhook has been verified above.
+    if await design_credit_payment_service.matches_webhook(event_type, payload):
+        return await design_credit_payment_service.handle_webhook(event_type, event_id, payload)
     return await razorpay_payment_service.handle_webhook(event_type, event_id, payload)
 
 
@@ -184,3 +205,22 @@ async def create_payment(
         user,
 
     )
+
+
+@router.put("/{payment_id}")
+async def update_payment(
+    payment_id: str,
+    body: PaymentUpdateIn,
+    user=Depends(require_roles("CONTRACTOR")),
+):
+    return await payment_service.update_payment(payment_id, body, user)
+
+
+@router.post("/{payment_id}/void")
+async def void_payment(
+    payment_id: str,
+    body: PaymentVoidIn,
+    user=Depends(require_roles("CONTRACTOR")),
+):
+    """Soft-void a financial record; history and audit evidence remain intact."""
+    return await payment_service.void_payment(payment_id, body.reason, user)

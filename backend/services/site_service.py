@@ -2,7 +2,7 @@ import asyncio
 
 from fastapi import HTTPException
 
-from core import new_id, now_iso
+from core import db, new_id, now_iso
 
 from repositories.site_repository import site_repository
 
@@ -587,6 +587,29 @@ class SiteService:
     async def _hydrate_sites(self, sites: list[dict], company_id: str) -> list[dict]:
         if not sites:
             return []
+        # List and detail now expose the same canonical date/budget fields.
+        # Financial totals are calculated from the tenant-scoped ledger rather
+        # than copied into a site document where they can become stale.
+        site_ids = [site["id"] for site in sites]
+        financial_rows = await db.payments.aggregate([
+            {"$match": {
+                "company_id": company_id, "site_id": {"$in": site_ids},
+                "voided_at": {"$exists": False},
+            }},
+            {"$group": {
+                "_id": "$site_id",
+                "receipts": {"$sum": {"$cond": [{"$eq": ["$type", "CLIENT_RECEIVED"]}, "$amount", 0]}},
+                "expenses": {"$sum": {"$cond": [{"$in": ["$type", ["EXPENSE", "LABOUR", "MATERIAL"]]}, "$amount", 0]}},
+            }},
+        ]).to_list(length=len(site_ids))
+        financial_by_site = {
+            row["_id"]: {
+                "total_client_receipts": float(row.get("receipts") or 0),
+                "total_expenses": float(row.get("expenses") or 0),
+                "net_cash_balance": float(row.get("receipts") or 0) - float(row.get("expenses") or 0),
+            }
+            for row in financial_rows
+        }
         user_ids = set()
         client_emails = set()
         for site in sites:
@@ -614,11 +637,11 @@ class SiteService:
             if user
         }
         return [
-            self._hydrate_site(site, users_by_id, users_by_email)
+            self._hydrate_site(site, users_by_id, users_by_email, financial_by_site.get(site["id"], {}))
             for site in sites
         ]
 
-    def _hydrate_site(self, site: dict, users_by_id: dict, users_by_email: dict) -> dict:
+    def _hydrate_site(self, site: dict, users_by_id: dict, users_by_email: dict, financials: dict | None = None) -> dict:
         result = dict(site)
         supervisor_ids = list(dict.fromkeys([
             *(site.get("supervisor_ids") or []),
@@ -643,6 +666,12 @@ class SiteService:
             "client_id": client_ids[0] if client_ids else None,
             "client_name": (client or {}).get("full_name") or site.get("client_name"),
             "client_email": (client or {}).get("email") or site.get("client_email"),
+            "budget": site.get("budget"),
+            "start_date": site.get("start_date"),
+            "end_date": site.get("end_date"),
+            "total_client_receipts": (financials or {}).get("total_client_receipts", 0),
+            "total_expenses": (financials or {}).get("total_expenses", 0),
+            "net_cash_balance": (financials or {}).get("net_cash_balance", 0),
         })
         return result
         

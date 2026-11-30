@@ -1127,6 +1127,8 @@ async def on_start():
         await db.founding_offer_slots.create_index("id", unique=True)
         await db.founding_offer_slots.create_index([("status", 1), ("expires_at", 1)])
         await db.founding_offer_slots.create_index([("company_id", 1), ("status", 1)])
+        await db.founding_offer_company_claims.create_index("company_id", unique=True)
+        await db.founding_offer_company_claims.create_index([("status", 1), ("expires_at", 1)])
         # This lock serialises distinct purchases for one company.  It avoids
         # a non-transactional read/modify/write race on subscription expiry.
         await db.subscription_fulfilment_locks.create_index("company_id", unique=True)
@@ -1138,7 +1140,29 @@ async def on_start():
         await db.razorpay_refunds.create_index("razorpay_refund_id", unique=True)
         await db.razorpay_refunds.create_index([("razorpay_payment_id", 1), ("razorpay_mode", 1), ("status", 1)])
         await db.subscription_credit_grants.create_index("payment_id", unique=True)
+        await db.premium_trial_credit_grants.create_index("trial_marker", unique=True)
+        await db.premium_trial_credit_grants.create_index("lease_expires_at", expireAfterSeconds=0)
         await db.design_transactions.create_index("subscription_payment_id", unique=True, sparse=True)
+        await db.design_transactions.create_index("premium_trial_marker", unique=True, sparse=True)
+        await db.design_transactions.create_index("credit_purchase_payment_id", unique=True, sparse=True)
+        await db.design_credit_payments.create_index("id", unique=True)
+        await db.design_credit_payments.create_index("razorpay_order_id", unique=True, sparse=True)
+        await db.design_credit_payments.create_index("razorpay_payment_id", unique=True, sparse=True)
+        await db.design_credit_payments.create_index([("company_id", 1), ("created_at", -1)])
+        await db.design_credit_webhook_events.create_index("event_id", unique=True)
+        await db.design_credit_webhook_events.create_index("expires_at", expireAfterSeconds=0)
+        # Legacy pack documents remain readable for backwards compatibility;
+        # the live editable catalogue is now atomically stored in the single
+        # settings document below.
+        await db.design_credit_packs.create_index("code", unique=True, sparse=True)
+        await db.design_credit_packs.create_index([("active", 1), ("display_order", 1)])
+        await db.design_credit_settings.create_index("id", unique=True)
+        await db.design_wallets.create_index("company_id", unique=True)
+        await db.design_credit_refunds.create_index("razorpay_refund_id", unique=True)
+        await db.design_credit_refunds.create_index([("razorpay_payment_id", 1), ("status", 1)])
+        await db.design_credit_adjustments.create_index("idempotency_key", unique=True)
+        await db.design_credit_adjustments.create_index("adjustment_id", unique=True)
+        await db.design_transactions.create_index("manual_adjustment_id", unique=True, sparse=True)
         await db.notifications.create_index("dedupe_key", unique=True, sparse=True)
     except Exception:
         logger.exception("Startup provisioning failed")

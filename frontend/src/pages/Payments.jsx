@@ -1,126 +1,53 @@
 import React from "react";
-import { Plus, Wallet, TrendingUp, TrendingDown, Activity } from "lucide-react";
+import { Eye, Pencil, Plus, Search, Wallet, XCircle } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { StatCard, Chip, EmptyState, SectionTitle } from "@/components/dashboard/Primitives";
+import { StatCard, Chip, EmptyState } from "@/components/dashboard/Primitives";
+import PageHeader from "@/components/common/PageHeader";
 import { inr, fmtDate } from "@/lib/constants";
 import { toast } from "sonner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
-const TYPE_CHIP = {
-  CLIENT_RECEIVED: "bg-emerald-100 text-emerald-700",
-  EXPENSE: "bg-blue-100 text-blue-700",
-  LABOUR: "bg-blue-100 text-blue-700",
-  MATERIAL: "bg-yellow-100 text-yellow-800",
-  SUBSCRIPTION: "bg-purple-100 text-purple-700",
-};
+const TYPES = ["ALL", "CLIENT_RECEIVED", "LABOUR", "MATERIAL", "EXPENSE", "VOIDED"];
+const badge = (type) => ({ CLIENT_RECEIVED: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300", LABOUR: "bg-blue-500/15 text-blue-700 dark:text-blue-300", MATERIAL: "bg-amber-500/15 text-amber-800 dark:text-amber-200", EXPENSE: "bg-slate-500/15 text-slate-700 dark:text-slate-200", VOIDED: "bg-red-500/15 text-red-700 dark:text-red-300" }[type] || "bg-slate-500/15 text-slate-700");
+const exact = (amount) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(Number(amount || 0));
 
 export default function Payments() {
   const { user } = useAuth();
-  const [list, setList] = React.useState([]);
-  const [open, setOpen] = React.useState(false);
-  const [sites, setSites] = React.useState([]);
-
-  const load = async () => {
-    const [p, s] = await Promise.all([api.get("/payments"), api.get("/sites")]);
-    setList(p.data); setSites(s.data);
-  };
-  React.useEffect(() => { load(); }, []);
-
-  const sumBy = (t) => list.filter((p) => p.type === t).reduce((a, b) => a + b.amount, 0);
-  const received = sumBy("CLIENT_RECEIVED");
-  const expense = sumBy("EXPENSE") + sumBy("MATERIAL") + sumBy("LABOUR");
-  const profit = received - expense;
-
-  return (
-    <div className="space-y-6 ss-fade-in">
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <h1 className="font-display text-3xl font-extrabold tracking-tight">Payments</h1>
-          <p className="text-sm text-gray-500 mt-1">Client receipts, labour, materials, expenses & P&L.</p>
-        </div>
-        {user.role === "CONTRACTOR" && (
-          <Dialog open={open} onOpenChange={setOpen}>
-            <DialogTrigger asChild>
-              <button className="ss-btn-accent" data-testid="pay-add"><Plus className="h-4 w-4" /> New Entry</button>
-            </DialogTrigger>
-            <PaymentForm sites={sites} onDone={() => { setOpen(false); load(); }} />
-          </Dialog>
-        )}
-      </div>
-
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-5">
-        <StatCard label="Total Received" value={inr(received)} icon={TrendingUp} accent="ink" testId="pay-stat-received" />
-        <StatCard label="Total Expenses" value={inr(expense)} icon={TrendingDown} accent="blue" testId="pay-stat-expense" />
-        <StatCard label="Net Profit" value={inr(profit)} icon={Activity} accent="yellow" testId="pay-stat-profit" />
-        <StatCard label="Entries" value={list.length} icon={Wallet} accent="soft" testId="pay-stat-count" />
-      </div>
-
-      {list.length === 0 ? (
-        <EmptyState icon={Wallet} title="No transactions yet" description="Record your first client receipt or expense." />
-      ) : (
-        <div className="ss-card p-5 overflow-x-auto">
-          <SectionTitle title="Recent Transactions" />
-          <table className="ss-table">
-            <thead><tr><th>Date</th><th>Type</th><th>Description</th><th>Party</th><th className="text-right">Amount</th></tr></thead>
-            <tbody>
-              {list.map((p) => (
-                <tr key={p.id} data-testid={`pay-row-${p.id}`}>
-                  <td>{fmtDate(p.date)}</td>
-                  <td><Chip className={TYPE_CHIP[p.type] || "bg-gray-100 text-gray-700"}>{p.type.replace("_", " ")}</Chip></td>
-                  <td>{p.description}</td>
-                  <td>{p.party || "—"}</td>
-                  <td className="text-right font-bold">{inr(p.amount)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-    </div>
-  );
+  const [list, setList] = React.useState([]); const [sites, setSites] = React.useState([]); const [loading, setLoading] = React.useState(true);
+  const [createOpen, setCreateOpen] = React.useState(false); const [selected, setSelected] = React.useState(null); const [editing, setEditing] = React.useState(null); const [voiding, setVoiding] = React.useState(null);
+  const [filters, setFilters] = React.useState({ search: "", site: "ALL", type: "ALL", from: "", to: "" }); const [sort, setSort] = React.useState("date-desc"); const [page, setPage] = React.useState(1);
+  const load = React.useCallback(async () => { setLoading(true); try { const [payments, siteRows] = await Promise.all([api.get("/payments"), api.get("/sites")]); setList(payments.data || []); setSites(siteRows.data || []); } catch (error) { toast.error(error?.response?.data?.detail || "Unable to load transactions"); } finally { setLoading(false); } }, []);
+  React.useEffect(() => { load(); }, [load]);
+  const active = list.filter((item) => item.status !== "VOIDED" && !item.voided_at);
+  const received = active.filter((item) => item.type === "CLIENT_RECEIVED").reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const labour = active.filter((item) => item.type === "LABOUR").reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const material = active.filter((item) => item.type === "MATERIAL").reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const other = active.filter((item) => item.type === "EXPENSE").reduce((sum, item) => sum + Number(item.amount || 0), 0);
+  const expenses = labour + material + other;
+  const visible = list.filter((item) => (filters.site === "ALL" || item.site_id === filters.site) && (filters.type === "ALL" || (filters.type === "VOIDED" ? item.status === "VOIDED" || item.voided_at : item.type === filters.type)) && (!filters.from || item.date >= filters.from) && (!filters.to || item.date <= filters.to) && `${item.description || ""} ${item.party || ""} ${item.type || ""}`.toLowerCase().includes(filters.search.toLowerCase())).sort((a, b) => sort === "amount-desc" ? Number(b.amount) - Number(a.amount) : sort === "amount-asc" ? Number(a.amount) - Number(b.amount) : sort === "date-asc" ? String(a.date).localeCompare(String(b.date)) : String(b.date).localeCompare(String(a.date)));
+  const perPage = 10; const pageCount = Math.max(1, Math.ceil(visible.length / perPage)); const rows = visible.slice((page - 1) * perPage, page * perPage);
+  React.useEffect(() => { setPage(1); }, [filters, sort]);
+  const actions = user?.role === "CONTRACTOR" && <Dialog open={createOpen} onOpenChange={setCreateOpen}><DialogTrigger asChild><button className="ss-action-primary"><Plus className="h-4 w-4" />New entry</button></DialogTrigger><DialogContent><DialogHeader><DialogTitle>New transaction</DialogTitle></DialogHeader><PaymentCreateForm sites={sites} onDone={() => { setCreateOpen(false); load(); }} /></DialogContent></Dialog>;
+  return <div className="space-y-5 ss-fade-in"><PageHeader title="Payments" subtitle="Cash receipts and recorded expenses. Net cash balance is not accounting profit." actions={actions} />
+    <div className="grid grid-cols-2 gap-3 lg:grid-cols-5"><StatCard label="Total Received" value={inr(received)} icon={Wallet} accent="ink" /><StatCard label="Labour Expenses" value={inr(labour)} icon={Wallet} accent="blue" /><StatCard label="Material Expenses" value={inr(material)} icon={Wallet} accent="yellow" /><StatCard label="Other Expenses" value={inr(other)} icon={Wallet} accent="soft" /><StatCard label="Total Expenses" value={inr(expenses)} icon={Wallet} accent="blue" /></div>
+    <div className="rounded-xl border border-blue-500/20 bg-blue-500/5 px-4 py-3 text-sm text-slate-700 dark:text-slate-200"><strong>Net cash balance: {inr(received - expenses)}.</strong> This is client receipts less recorded payments; it is not accounting profit.</div>
+    <div className="ss-toolbar"><label className="relative grow"><Search className="pointer-events-none absolute left-3 top-3 h-4 w-4 text-slate-400" /><input className="ss-input w-full pl-9" value={filters.search} onChange={(event) => setFilters({ ...filters, search: event.target.value })} placeholder="Search description or party" /></label><Select value={filters.site} onValueChange={(site) => setFilters({ ...filters, site })}><SelectTrigger className="w-full sm:w-44"><SelectValue placeholder="Site" /></SelectTrigger><SelectContent className="z-[70]"><SelectItem value="ALL">All sites</SelectItem>{sites.map((site) => <SelectItem key={site.id} value={site.id}>{site.name}</SelectItem>)}</SelectContent></Select><Select value={filters.type} onValueChange={(type) => setFilters({ ...filters, type })}><SelectTrigger className="w-full sm:w-44"><SelectValue /></SelectTrigger><SelectContent className="z-[70]">{TYPES.map((type) => <SelectItem key={type} value={type}>{type === "ALL" ? "All types" : type.replaceAll("_", " ")}</SelectItem>)}</SelectContent></Select><input aria-label="From date" className="ss-input w-full sm:w-36" type="date" value={filters.from} onChange={(event) => setFilters({ ...filters, from: event.target.value })} /><input aria-label="To date" className="ss-input w-full sm:w-36" type="date" value={filters.to} onChange={(event) => setFilters({ ...filters, to: event.target.value })} /><Select value={sort} onValueChange={setSort}><SelectTrigger className="w-full sm:w-40"><SelectValue /></SelectTrigger><SelectContent className="z-[70]"><SelectItem value="date-desc">Newest first</SelectItem><SelectItem value="date-asc">Oldest first</SelectItem><SelectItem value="amount-desc">Amount high-low</SelectItem><SelectItem value="amount-asc">Amount low-high</SelectItem></SelectContent></Select></div>
+    {loading ? <div className="py-16 text-center ss-muted">Loading transactions…</div> : !rows.length ? <EmptyState icon={Wallet} title="No matching transactions" description="Adjust filters or record a receipt or expense." /> : <div className="ss-table-wrap"><table className="ss-table"><thead><tr><th>Date</th><th>Type</th><th>Description</th><th>Party</th><th className="text-right">Exact amount</th><th /></tr></thead><tbody>{rows.map((item) => <tr key={item.id}><td>{fmtDate(item.date)}</td><td><Chip className={badge(item.status === "VOIDED" || item.voided_at ? "VOIDED" : item.type)}>{item.status === "VOIDED" || item.voided_at ? "VOIDED" : item.type.replaceAll("_", " ")}</Chip></td><td>{item.description}</td><td>{item.party || "—"}</td><td className="text-right font-semibold">{exact(item.amount)}</td><td><div className="flex justify-end gap-1"><button onClick={() => setSelected(item)} className="ss-action-secondary min-h-8 px-2" aria-label="View transaction"><Eye className="h-4 w-4" /></button>{user?.role === "CONTRACTOR" && !(item.status === "VOIDED" || item.voided_at) && <><button onClick={() => setEditing(item)} className="ss-action-secondary min-h-8 px-2" aria-label="Edit transaction"><Pencil className="h-4 w-4" /></button><button onClick={() => setVoiding(item)} className="ss-action-secondary min-h-8 px-2 text-red-600" aria-label="Void transaction"><XCircle className="h-4 w-4" /></button></>}</div></td></tr>)}</tbody></table></div>}
+    <div className="flex items-center justify-between text-sm ss-muted"><span>{visible.length} transaction(s)</span><div className="flex gap-2"><button className="ss-action-secondary min-h-8" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button><span className="pt-2">{page} / {pageCount}</span><button className="ss-action-secondary min-h-8" disabled={page >= pageCount} onClick={() => setPage(page + 1)}>Next</button></div></div>
+    <TransactionDialog title="Transaction" item={selected} onClose={() => setSelected(null)} />
+    <PaymentForm item={editing} sites={sites} onDone={() => { setEditing(null); load(); }} />
+    <VoidDialog item={voiding} onDone={() => { setVoiding(null); load(); }} />
+  </div>;
 }
 
-function PaymentForm({ sites, onDone }) {
-  const [f, setF] = React.useState({
-    site_id: sites[0]?.id || "", type: "CLIENT_RECEIVED", amount: 0,
-    description: "", date: new Date().toISOString().slice(0, 10), party: "",
-  });
-  const submit = async (e) => {
-    e.preventDefault();
-    try {
-      await api.post("/payments", { ...f, amount: Number(f.amount) });
-      toast.success("Saved"); onDone();
-    } catch (err) { toast.error(err?.response?.data?.detail || "Failed"); }
-  };
-  return (
-    <DialogContent>
-      <DialogHeader><DialogTitle>Add Transaction</DialogTitle></DialogHeader>
-      <form onSubmit={submit} className="grid gap-4 md:grid-cols-2">
-        <div className="md:col-span-2"><label className="text-xs font-bold uppercase text-gray-500">Site</label>
-          <Select value={f.site_id} onValueChange={(v) => setF({ ...f, site_id: v })}>
-            <SelectTrigger className="mt-1" data-testid="payf-site"><SelectValue /></SelectTrigger>
-            <SelectContent>{sites.map((s) => <SelectItem key={s.id} value={s.id}>{s.name}</SelectItem>)}</SelectContent>
-          </Select>
-        </div>
-        <div><label className="text-xs font-bold uppercase text-gray-500">Type</label>
-          <Select value={f.type} onValueChange={(v) => setF({ ...f, type: v })}>
-            <SelectTrigger className="mt-1" data-testid="payf-type"><SelectValue /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="CLIENT_RECEIVED">Client Received</SelectItem>
-              <SelectItem value="EXPENSE">Expense</SelectItem>
-              <SelectItem value="LABOUR">Labour Payment</SelectItem>
-              <SelectItem value="MATERIAL">Material Purchase</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-        <div><label className="text-xs font-bold uppercase text-gray-500">Amount</label><input type="number" required className="ss-input mt-1" value={f.amount} onChange={(e)=>setF({...f, amount:e.target.value})} data-testid="payf-amount" /></div>
-        <div className="md:col-span-2"><label className="text-xs font-bold uppercase text-gray-500">Description</label><input required className="ss-input mt-1" value={f.description} onChange={(e)=>setF({...f, description:e.target.value})} data-testid="payf-desc" /></div>
-        <div><label className="text-xs font-bold uppercase text-gray-500">Party</label><input className="ss-input mt-1" value={f.party} onChange={(e)=>setF({...f, party:e.target.value})} /></div>
-        <div><label className="text-xs font-bold uppercase text-gray-500">Date</label><input type="date" required className="ss-input mt-1" value={f.date} onChange={(e)=>setF({...f, date:e.target.value})} /></div>
-        <button type="submit" className="ss-btn-accent md:col-span-2" data-testid="payf-submit">Save</button>
-      </form>
-    </DialogContent>
-  );
-}
+function TransactionDialog({ title, item, onClose }) { return <Dialog open={Boolean(item)} onOpenChange={(open) => !open && onClose()}><DialogContent><DialogHeader><DialogTitle>{title}</DialogTitle></DialogHeader>{item && <dl className="grid grid-cols-2 gap-3 text-sm"><dt className="ss-muted">Date</dt><dd>{fmtDate(item.date)}</dd><dt className="ss-muted">Type</dt><dd>{item.type}</dd><dt className="ss-muted">Amount</dt><dd className="font-bold">{exact(item.amount)}</dd><dt className="ss-muted">Party</dt><dd>{item.party || "—"}</dd><dt className="ss-muted">Description</dt><dd>{item.description}</dd></dl>}</DialogContent></Dialog>; }
+
+function PaymentForm({ sites, onDone, item }) { const [form, setForm] = React.useState(null); const [busy, setBusy] = React.useState(false); React.useEffect(() => { setForm(item ? { ...item } : { site_id: sites?.[0]?.id || "", type: "CLIENT_RECEIVED", amount: "", description: "", date: new Date().toISOString().slice(0, 10), party: "" }); }, [item, sites]); const save = async (event) => { event.preventDefault(); setBusy(true); try { const payload = { type: form.type, amount: Number(form.amount), description: form.description, date: form.date, party: form.party || null }; if (item) await api.put(`/payments/${item.id}`, payload); else await api.post("/payments", { ...payload, site_id: form.site_id }); toast.success(item ? "Transaction updated" : "Transaction saved"); onDone(); } catch (error) { toast.error(error?.response?.data?.detail || "Unable to save transaction"); } finally { setBusy(false); } }; return <Dialog open={Boolean(item)} onOpenChange={(open) => !open && item && onDone()}>{item && <DialogContent><DialogHeader><DialogTitle>Edit transaction</DialogTitle></DialogHeader><PaymentFields form={form} setForm={setForm} sites={sites} edit /><button onClick={save} disabled={busy} className="ss-action-primary w-full">{busy ? "Saving…" : "Save changes"}</button></DialogContent>}</Dialog>; }
+
+function PaymentFields({ form, setForm, sites, edit }) { if (!form) return null; const set = (key, value) => setForm({ ...form, [key]: value }); return <div className="grid gap-3 sm:grid-cols-2"><label className="text-sm">Site<select disabled={edit} value={form.site_id} onChange={(e) => set("site_id", e.target.value)} className="ss-input mt-1 w-full">{sites.map((site) => <option key={site.id} value={site.id}>{site.name}</option>)}</select></label><label className="text-sm">Type<select value={form.type} onChange={(e) => set("type", e.target.value)} className="ss-input mt-1 w-full">{TYPES.slice(1, 5).map((type) => <option key={type} value={type}>{type.replaceAll("_", " ")}</option>)}</select></label><label className="text-sm">Amount<input required type="number" min="0.01" value={form.amount} onChange={(e) => set("amount", e.target.value)} className="ss-input mt-1 w-full" /></label><label className="text-sm">Date<input required type="date" value={form.date} onChange={(e) => set("date", e.target.value)} className="ss-input mt-1 w-full" /></label><label className="text-sm sm:col-span-2">Description<input required value={form.description} onChange={(e) => set("description", e.target.value)} className="ss-input mt-1 w-full" /></label><label className="text-sm sm:col-span-2">Party<input value={form.party || ""} onChange={(e) => set("party", e.target.value)} className="ss-input mt-1 w-full" /></label></div>; }
+
+function PaymentCreateForm({ sites, onDone }) { const [form, setForm] = React.useState({ site_id: sites?.[0]?.id || "", type: "CLIENT_RECEIVED", amount: "", description: "", date: new Date().toISOString().slice(0, 10), party: "" }); const [busy, setBusy] = React.useState(false); const save = async (event) => { event.preventDefault(); setBusy(true); try { await api.post("/payments", { ...form, amount: Number(form.amount), party: form.party || null }); toast.success("Transaction saved"); onDone(); } catch (error) { toast.error(error?.response?.data?.detail || "Unable to save transaction"); } finally { setBusy(false); } }; return <form onSubmit={save} className="space-y-4"><PaymentFields form={form} setForm={setForm} sites={sites} /><button disabled={busy || !form.site_id} className="ss-action-primary w-full">{busy ? "Saving…" : "Save transaction"}</button></form>; }
+
+function VoidDialog({ item, onDone }) { const [reason, setReason] = React.useState(""); const [busy, setBusy] = React.useState(false); const confirm = async () => { setBusy(true); try { await api.post(`/payments/${item.id}/void`, { reason }); toast.success("Transaction voided"); onDone(); } catch (error) { toast.error(error?.response?.data?.detail || "Unable to void transaction"); } finally { setBusy(false); } }; return <Dialog open={Boolean(item)} onOpenChange={(open) => !open && onDone()}>{item && <DialogContent><DialogHeader><DialogTitle>Void transaction</DialogTitle></DialogHeader><p className="text-sm ss-muted">This preserves the financial record and audit trail. It cannot be undone from this screen.</p><input value={reason} onChange={(event) => setReason(event.target.value)} className="ss-input" placeholder="Reason for voiding" /><button disabled={reason.trim().length < 3 || busy} onClick={confirm} className="ss-action w-full bg-red-600 text-white hover:bg-red-700">{busy ? "Voiding…" : "Confirm void"}</button></DialogContent>}</Dialog>; }

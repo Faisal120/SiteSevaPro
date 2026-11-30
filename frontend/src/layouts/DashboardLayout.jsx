@@ -41,8 +41,8 @@ export default function DashboardLayout() {
     return (
         <div
             className={`
-        h-screen
-        overflow-hidden
+        min-h-dvh
+        overflow-x-hidden
         relative
         flex
         ${theme === "dark" ? "ss-dark bg-[#090a0c]" : "bg-[#EEF3FA]"}
@@ -84,6 +84,7 @@ export default function DashboardLayout() {
           flex-1
           flex
           flex-col
+          min-w-0
           overflow-hidden
           relative
 
@@ -106,8 +107,9 @@ export default function DashboardLayout() {
 
         ${theme === "dark" ? "bg-[#090a0c]" : "bg-[#F6F8FC]"}
 
-        p-6
-        lg:p-8
+        px-3 py-4
+        sm:px-5 sm:py-5
+        lg:px-7 lg:py-6
 
         transition-all
         duration-300
@@ -119,13 +121,8 @@ export default function DashboardLayout() {
 
             w-full
 
-            ${theme === "dark" ? "rounded-[20px] bg-[#111214] border-[#25272c] shadow-none" : "rounded-[28px] bg-white border-slate-200/70 shadow-[0_20px_60px_rgba(15,23,42,.06)]"}
-
-            border
-
-            min-h-full
-
-            p-8
+            min-h-full max-w-[1600px]
+            ${theme === "dark" ? "text-slate-100" : "text-slate-900"}
         `}
                     >
                         <Outlet />

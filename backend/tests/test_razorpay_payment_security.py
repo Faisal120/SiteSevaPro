@@ -23,11 +23,11 @@ from v2 import retired_manual_payment_request
 
 
 def payment_record():
-    return {"id": "internal-payment", "amount_paise": 299900, "currency": "INR", "razorpay_mode": "test"}
+    return {"id": "internal-payment", "amount_paise": 149900, "currency": "INR", "razorpay_mode": "test"}
 
 
 def provider_payment(**overrides):
-    payment = {"id": "pay_test_1", "order_id": "order_test_1", "amount": 299900, "currency": "INR", "status": "captured"}
+    payment = {"id": "pay_test_1", "order_id": "order_test_1", "amount": 149900, "currency": "INR", "status": "captured"}
     payment.update(overrides)
     return payment
 
@@ -192,8 +192,8 @@ def test_legacy_manual_payment_and_credit_purchase_endpoints_stay_retired():
 
 
 def test_safe_payment_payload_never_contains_provider_signature_or_raw_data():
-    public = _safe_payment({"id": "p1", "status": "CAPTURED", "amount": 2999, "provider_signature": "secret", "provider_payload": {"sensitive": True}, "notes": {"email": "private"}})
-    assert public == {"id": "p1", "status": "CAPTURED", "amount": 2999}
+    public = _safe_payment({"id": "p1", "status": "CAPTURED", "amount": 1499, "provider_signature": "secret", "provider_payload": {"sensitive": True}, "notes": {"email": "private"}})
+    assert public == {"id": "p1", "status": "CAPTURED", "amount": 1499}
 
 
 def test_webhook_rejects_missing_signature(monkeypatch):

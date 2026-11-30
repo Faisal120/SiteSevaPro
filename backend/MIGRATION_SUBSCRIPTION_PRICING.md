@@ -1,31 +1,58 @@
 # Subscription pricing migration
 
-The Starter plan and the new commercial catalogue are additive. Existing
-subscription, payment and invoice records are not deleted or repriced.
+This additive migration supports the four-plan catalogue and the founding-members offer. It never deletes customer data, resets wallets, reprices historical payments/invoices, rewrites legacy `PRO` plan identifiers, or changes a paid subscription's expiry.
 
-## Before applying
+## Target pricing
 
-1. Take and verify a MongoDB Atlas backup.
-2. Run this script against an isolated restore first.
-3. Confirm that `DB_NAME` names the intended database. The script defaults to
-   dry-run and refuses writes unless `--apply --confirm-db <DB_NAME>` are both
-   supplied.
+| Plan | Monthly amount |
+| --- | ---: |
+| Free | ₹0 |
+| Starter | ₹499 |
+| Premium | ₹1,499 |
+| Enterprise | ₹4,999 |
+
+The optional Founding Members commitment is Premium at ₹999 for its first three *successfully captured* manual monthly purchases, then ₹1,499. It is not recurring auto-debit functionality.
+
+## Preconditions
+
+1. Take and verify a MongoDB Atlas backup and test restore.
+2. Stop if the target is production until an owner has approved the change window.
+3. Use a service environment with `MONGO_URL` (or `MONGODB_URI`) and the exact target `DB_NAME` only. Do not use the developer `.env` by accident.
+4. Run the dry-run against an isolated restore first and review malformed trial-expiry and ambiguous founding-slot counts.
 
 ```bash
 cd /opt/siteseva
 sudo -u siteseva /opt/siteseva/venv/bin/python backend/scripts/migrate_subscription_pricing.py
-sudo -u siteseva /opt/siteseva/venv/bin/python backend/scripts/migrate_subscription_pricing.py --apply --confirm-db sitesevapro_prod
 ```
 
-The migration only adds `catalog_version` and legacy-plan metadata where
-needed. It does not rewrite an existing paid subscription's amount, expiry,
-plan identifier, applied payment list, invoices, or transaction history.
-Legacy `PRO` identifiers remain readable and are interpreted as Premium by the
-catalogue; they are not silently rewritten.
+The script refuses writes by default. A reviewed production application requires both flags and exact database-name confirmation:
+
+```bash
+sudo -u siteseva /opt/siteseva/venv/bin/python backend/scripts/migrate_subscription_pricing.py \
+  --apply --confirm-db sitesevapro_prod
+```
+
+## What it adds
+
+- `catalog_version` on subscription documents missing it.
+- Missing fields on already-redeemed founding slots: the ₹999 offer price, ₹1,499 regular price, three-period duration, and durable applied-payment marker. Existing values are never overwritten.
+- Additive indexes:
+  - `founding_offer_company_claims.company_id` unique;
+  - `founding_offer_company_claims(status, expires_at)`;
+  - `premium_trial_credit_grants.trial_marker` unique;
+  - TTL `premium_trial_credit_grants.lease_expires_at`;
+  - sparse-unique `design_transactions.premium_trial_marker`.
+
+If company claims are duplicated, index creation is blocked and the report identifies the condition without changing data. Resolve those records under a reviewed data-change ticket, then rerun the dry-run.
+
+## Trial and promotion safety
+
+- An active paid Starter, Premium, Enterprise, or legacy `PRO` agreement is never overwritten by a Premium trial.
+- Trial credits use a durable company marker and can recover after a worker crash without a duplicate grant.
+- Invalid/missing expiry data on a record explicitly marked as a Premium trial is downgraded to Free at entitlement evaluation; paid legacy records with malformed expiry are preserved for review rather than guessed at.
+- The first promotion reservation consumes a numbered slot only after an explicit claim; later eligible periods are tied to the redeemed company commitment. Failed, abandoned, duplicate, or unverified orders do not consume a period.
+- A captured payment whose reservation was replaced is retained as `REFUND_REVIEW_REQUIRED`; it is never silently lost or used to create an entitlement.
 
 ## Rollback
 
-Application rollback is safe because the new fields are additive. Restore the
-previous backend version to stop using them. If a field cleanup is ever needed,
-use a reviewed, database-specific change ticket after an Atlas backup; do not
-delete subscriptions, payments, invoices, sites, or design-wallet history.
+Application rollback is safe because all additions are backward-compatible fields/collections. Restore the prior release to stop interpreting the new metadata. Do **not** delete subscription, payment, invoice, project, or wallet history as rollback. Any data cleanup must be separately approved after an Atlas backup.

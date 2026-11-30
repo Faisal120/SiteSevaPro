@@ -84,6 +84,15 @@ class SiteSummary(BaseModel):
 
     last_activity: Optional[str] = None
 
+    # The list view intentionally uses the same canonical fields as detail.
+    # Optional keeps older site documents readable without fabricated values.
+    budget: Optional[float] = None
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    total_client_receipts: float = 0
+    total_expenses: float = 0
+    net_cash_balance: float = 0
+
 
 # ==========================================================
 # Site Detail

@@ -2,8 +2,20 @@ import React from "react";
 import { Download, FileImage, FileText, RefreshCw, Sparkles, Zap, WalletCards, Box, History } from "lucide-react";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 const TECHNICAL_DRAWINGS = [["ELECTRICAL", "Electrical Plan"], ["PLUMBING", "Plumbing Plan"], ["COLUMN", "Column Layout"], ["STRUCTURAL", "Structural Plan"], ["FOUNDATION", "Foundation Plan"], ["DOOR_WINDOW", "Door/Window Schedule"]];
+const RAZORPAY_SRC = "https://checkout.razorpay.com/v1/checkout.js";
+
+function loadCheckout() {
+    if (window.Razorpay) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+        const existing = document.querySelector(`script[src="${RAZORPAY_SRC}"]`);
+        if (existing) { existing.addEventListener("load", resolve, { once: true }); existing.addEventListener("error", reject, { once: true }); return; }
+        const script = document.createElement("script"); script.src = RAZORPAY_SRC; script.async = true;
+        script.onload = resolve; script.onerror = reject; document.body.appendChild(script);
+    });
+}
 
 export default function DesignStudio() {
     const [sites, setSites] = React.useState([]);
@@ -18,17 +30,25 @@ export default function DesignStudio() {
     const [selectedFloor, setSelectedFloor] = React.useState(1);
     const [threeDLoading, setThreeDLoading] = React.useState(false);
     const [view3D, setView3D] = React.useState(null);
+    const [creditPacks, setCreditPacks] = React.useState([]);
+    const [creditCatalogEnabled, setCreditCatalogEnabled] = React.useState(false);
+    const [selectedPack, setSelectedPack] = React.useState(null);
+    const [creditPurchaseHistory, setCreditPurchaseHistory] = React.useState([]);
+    const [creditPurchaseBusy, setCreditPurchaseBusy] = React.useState("");
     const floorBrief = (floor_number) => ({ floor_number, bedrooms: 2, bathrooms: 2, living: true, dining: true, kitchen: true, staircase: true, parking: false, balcony: false, pooja_room: false, study_room: false, store_room: false, utility_room: false, lift: false });
     const [form, setForm] = React.useState({ site_id: "", project_name: "", plot_width: "", plot_length: "", facing: "East", bedrooms: 2, bathrooms: 2, floors: 1, type: "2D", variation: 0, dining: true, kitchen: true, staircase: true, parking: false, garden: false, pooja_room: false, study_room: false, store_room: false, utility_room: false, lift: false, floor_requirements: [floorBrief(1)] });
 
     React.useEffect(() => {
         async function load() {
             try {
-                const [siteRes, walletRes, transactionRes, subscriptionRes] = await Promise.all([api.get("/sites"), api.get("/design-wallet"), api.get("/design-wallet/transactions"), api.get("/subscription")]);
+                const [siteRes, walletRes, transactionRes, subscriptionRes, catalogRes, purchasesRes] = await Promise.all([api.get("/sites"), api.get("/design-wallet"), api.get("/design-wallet/transactions"), api.get("/subscription"), api.get("/design-wallet/purchase/catalog"), api.get("/design-wallet/purchase/history")]);
                 setSites(siteRes.data || []);
                 setWallet(walletRes.data || { credits: 0 });
                 setTransactions(transactionRes.data || []);
                 setPlan(subscriptionRes.data?.plan || "FREE");
+                setCreditPacks(catalogRes.data?.packs || []);
+                setCreditCatalogEnabled(Boolean(catalogRes.data?.enabled));
+                setCreditPurchaseHistory(purchasesRes.data || []);
             } catch { toast.error("Unable to load Design Studio data"); }
         }
         load();
@@ -48,9 +68,35 @@ export default function DesignStudio() {
     const svg = activeDrawing === "FLOOR" ? layout?.svg || "" : technicalDrawing?.svg || "";
 
     async function refreshCredits() {
-        const [response, history] = await Promise.all([api.get("/design-wallet"), api.get("/design-wallet/transactions")]);
+        const [response, history, purchases] = await Promise.all([api.get("/design-wallet"), api.get("/design-wallet/transactions"), api.get("/design-wallet/purchase/history")]);
         setWallet(response.data || { credits: 0 });
         setTransactions(history.data || []);
+        setCreditPurchaseHistory(purchases.data || []);
+    }
+
+    async function purchaseCredits(pack) {
+        setCreditPurchaseBusy(pack.code);
+        try {
+            const { data: order } = await api.post("/design-wallet/purchase/orders", { pack_code: pack.code });
+            await loadCheckout();
+            if (!window.Razorpay) throw new Error("Secure checkout could not be loaded");
+            const checkout = new window.Razorpay({
+                key: order.key_id, amount: order.amount, currency: order.currency, order_id: order.order_id,
+                name: "SiteSeva Pro", description: `${order.pack.credits} AI design credits`, theme: { color: "#3B82F6" },
+                modal: { ondismiss: () => { toast.message("Checkout cancelled. No credits were added."); setCreditPurchaseBusy(""); } },
+                handler: async (response) => {
+                    try {
+                        const result = await api.post("/design-wallet/purchase/verify", response);
+                        if (result.data?.status === "CAPTURED") toast.success("Design credits added to your wallet.");
+                        else toast.message("Payment is pending verification. Do not pay again.");
+                        await refreshCredits();
+                    } catch (error) { toast.error(error?.response?.data?.detail || "Payment verification is pending. Do not pay again."); await refreshCredits(); }
+                    finally { setCreditPurchaseBusy(""); }
+                },
+            });
+            checkout.on("payment.failed", () => { toast.error("Payment failed. No credits were added."); setCreditPurchaseBusy(""); refreshCredits(); });
+            checkout.open();
+        } catch (error) { toast.error(error?.response?.data?.detail || error.message || "Unable to start secure checkout"); setCreditPurchaseBusy(""); }
     }
 
     async function generateMap(variation = form.variation, type = form.type) {
@@ -124,14 +170,14 @@ export default function DesignStudio() {
 
     return (
         <div className="studio-shell space-y-6">
-            <section className="studio-hero ss-card p-6 lg:p-8">
+            <section className="studio-hero ss-card p-5 sm:p-6 lg:p-8">
                 <div className="flex flex-col justify-between gap-5 sm:flex-row sm:items-start">
                     <div>
                         <div className="mb-2 flex items-center gap-2 text-blue-400"><Sparkles className="h-5 w-5" /><span className="text-sm font-semibold">Floor-wise architectural planning engine</span></div>
                         <h2 className="text-2xl font-bold">AI Design Studio</h2>
                         <p className="mt-2 max-w-2xl text-gray-400">Brief every floor separately, review a furnished CAD-style 2D plan, then create an open-top 3D concept for one approved floor.</p>
                     </div>
-                    <div className="studio-credit-card rounded-xl px-5 py-4"><div className="text-sm font-medium text-gray-400">Design credits</div><div className="mt-1 flex items-baseline gap-2"><span className="text-3xl font-bold text-blue-400">{wallet?.credits ?? 0}</span><span className="text-xs text-gray-500">available</span></div><p className="mt-3 inline-flex items-center gap-1 text-xs font-semibold text-blue-300"><WalletCards className="h-3.5 w-3.5" />Included with your subscription</p></div>
+                    <div className="studio-credit-card rounded-xl px-5 py-4"><div className="text-sm font-medium text-gray-400">Design credits</div><div className="mt-1 flex items-baseline gap-2"><span className="text-3xl font-bold text-blue-400">{wallet?.available_credits ?? wallet?.credits ?? 0}</span><span className="text-xs text-gray-500">available</span></div><div className="mt-3 grid grid-cols-2 gap-x-3 gap-y-1 text-xs text-gray-400"><span>Subscription: {wallet?.credit_breakdown?.subscription ?? 0}</span><span>Purchased: {wallet?.credit_breakdown?.purchased ?? 0}</span><span>Trial / promo: {(wallet?.credit_breakdown?.trial ?? 0) + (wallet?.credit_breakdown?.promotional ?? 0)}</span><span>Legacy: {wallet?.credit_breakdown?.legacy_unattributed ?? 0}</span></div></div>
                 </div>
                 <div className="studio-pricing mt-6 grid gap-3 rounded-xl p-4 text-sm md:grid-cols-3"><p><strong>2D floor plan</strong><br />10 credits per multi-floor brief · Premium and Enterprise.</p><p><strong>Furnished 3D concept</strong><br />25 credits per selected floor · Enterprise.</p><p><strong>Technical plan</strong><br />5 credits each after a floor plan · Enterprise.</p></div>
             </section>
@@ -162,6 +208,8 @@ export default function DesignStudio() {
                 <div className="studio-tabs flex flex-wrap gap-2 border-b border-white/10 p-3"><button onClick={() => { setView3D(null); setActiveDrawing("FLOOR"); }} className={`rounded-lg px-3 py-2 text-sm font-semibold ${activeDrawing === "FLOOR" ? "bg-white text-gray-900" : "text-gray-300"}`}>Floor Plan</button>{TECHNICAL_DRAWINGS.map(([type, label]) => { const exists = design?.outputs?.technical_drawings?.[type]; return <button key={type} onClick={() => { if (exists) { setView3D(null); setActiveDrawing(type); } else generateTechnicalDrawing(type); }} disabled={Boolean(technicalLoading)} className={`inline-flex items-center gap-1 rounded-lg px-3 py-2 text-sm font-semibold disabled:opacity-60 ${activeDrawing === type ? "bg-white text-gray-900" : "text-gray-300"}`}><Zap className="h-3.5 w-3.5" />{technicalLoading === type ? "Generating…" : exists ? label : `${label} · 5`}</button>; })}</div>
                 <div className="floor-plan-preview p-3 sm:p-6"><p className="mb-3 text-xs font-semibold uppercase tracking-[.15em] text-gray-500">{view3D ? "Furnished 3D conceptual renderer · selected floor" : "2D CAD plan with furniture"}</p><div dangerouslySetInnerHTML={{ __html: view3D?.svg || svg }} /></div>
             </section>}
+            <section className="ss-card p-5 sm:p-6"><div className="mb-4 flex flex-wrap items-start justify-between gap-3"><div className="flex items-center gap-2"><WalletCards className="h-5 w-5 text-blue-400" /><div><h3 className="font-bold">Buy AI design credits</h3><p className="text-sm text-gray-400">One-time payments only. Credits are added after Razorpay capture verification.</p></div></div>{creditCatalogEnabled && <button onClick={() => document.getElementById("credit-packs")?.scrollIntoView({ behavior: "smooth" })} className="ss-action-primary">Buy Credits</button>}</div>{creditCatalogEnabled && creditPacks.length ? <div id="credit-packs" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">{creditPacks.map((pack) => <article key={pack.code} className="rounded-xl border border-white/10 bg-black/15 p-4"><p className="font-semibold">{pack.name}</p><p className="mt-1 text-sm text-gray-400">{pack.credits} design credits</p><p className="mt-3 text-xl font-bold text-white">₹{Number(pack.price_inr).toLocaleString("en-IN")}</p><button onClick={() => setSelectedPack(pack)} disabled={Boolean(creditPurchaseBusy)} className="mt-4 w-full rounded-lg bg-blue-500 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-600 disabled:opacity-60">Choose pack</button></article>)}</div> : <p className="rounded-xl border border-white/10 bg-black/10 p-4 text-sm text-gray-400">Online AI-credit purchases are coming soon. Your plan and existing credits continue to work normally.</p>}{creditPurchaseHistory.length > 0 && <div className="mt-5 ss-table-wrap"><table className="ss-table"><thead><tr><th>Date</th><th>Pack</th><th>Credits</th><th>Amount</th><th>Status</th></tr></thead><tbody>{creditPurchaseHistory.map((payment) => <tr key={payment.id}><td>{new Date(payment.created_at).toLocaleDateString("en-IN")}</td><td>{payment.pack_code}</td><td>+{payment.credits}</td><td>₹{Number(payment.amount || 0).toLocaleString("en-IN")}</td><td>{payment.status === "FULFILLING" ? "PENDING VERIFICATION" : payment.status}</td></tr>)}</tbody></table></div>}</section>
+            <Dialog open={Boolean(selectedPack)} onOpenChange={(open) => !open && setSelectedPack(null)}><DialogContent className="z-[80] max-w-md"><DialogHeader><DialogTitle>Review AI credit purchase</DialogTitle></DialogHeader>{selectedPack && <div className="space-y-4"><div className="rounded-xl bg-slate-100 p-4 dark:bg-slate-800"><p className="font-semibold">{selectedPack.name}</p><p className="mt-1 text-sm text-slate-500 dark:text-slate-300">{selectedPack.credits} non-subscription AI design credits</p><p className="mt-3 text-2xl font-bold">₹{Number(selectedPack.price_inr).toLocaleString("en-IN")}</p></div><p className="text-sm text-slate-500 dark:text-slate-300">The amount and credits are verified by the server. No subscription plan changes and no automatic renewal are created.</p><button onClick={() => { purchaseCredits(selectedPack); setSelectedPack(null); }} disabled={Boolean(creditPurchaseBusy)} className="ss-action-primary w-full">{creditPurchaseBusy ? "Opening secure checkout…" : "Pay securely with Razorpay"}</button></div>}</DialogContent></Dialog>
             <section className="ss-card p-6"><div className="mb-4 flex items-center gap-2"><History className="h-5 w-5 text-blue-400" /><div><h3 className="font-bold">Design credit history</h3><p className="text-sm text-gray-400">Usage and subscription credit allocations.</p></div></div>{transactions.length ? <div className="overflow-x-auto"><table className="ss-table"><thead><tr><th>Date</th><th>Type</th><th>Description</th><th className="text-right">Credits</th></tr></thead><tbody>{transactions.map((transaction) => <tr key={transaction.id || `${transaction.created_at}-${transaction.description}`}><td>{new Date(transaction.created_at).toLocaleDateString("en-IN")}</td><td>{transaction.type}</td><td>{transaction.description}</td><td className={`text-right font-bold ${transaction.credits >= 0 ? "text-emerald-400" : "text-blue-300"}`}>{transaction.credits >= 0 ? "+" : ""}{transaction.credits}</td></tr>)}</tbody></table></div> : <p className="py-5 text-sm text-gray-500">No design credit activity yet.</p>}</section>
         </div>
     );

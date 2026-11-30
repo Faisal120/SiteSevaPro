@@ -11,6 +11,7 @@ from services.notification_service import (
     notification_service,
 )
 from services.access_control import require_site_access
+from repositories.audit_repository import audit_repository
 
 class PaymentService:
 
@@ -102,6 +103,45 @@ class PaymentService:
         )
 
         return document
+
+    async def update_payment(self, payment_id: str, body, user: dict):
+        if user.get("role") != "CONTRACTOR":
+            raise HTTPException(status_code=403, detail="Only contractors can edit transactions")
+        existing = await payment_repository.get(payment_id, user["company_id"])
+        if not existing:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        await require_site_access(existing["site_id"], user, write=True)
+        changes = body.model_dump(exclude_none=True)
+        if not changes:
+            raise HTTPException(status_code=422, detail="No transaction changes supplied")
+        changes["updated_at"] = now_iso()
+        changes["updated_by"] = user["id"]
+        updated = await payment_repository.update(payment_id, user["company_id"], changes)
+        if not updated:
+            raise HTTPException(status_code=409, detail="This transaction has already been voided")
+        await audit_repository.log(
+            "PAYMENT_UPDATED", "Financial transaction updated", actor_id=user["id"],
+            company_id=user["company_id"], account_id=payment_id, outcome="SUCCESS",
+        )
+        return updated
+
+    async def void_payment(self, payment_id: str, reason: str, user: dict):
+        if user.get("role") != "CONTRACTOR":
+            raise HTTPException(status_code=403, detail="Only contractors can void transactions")
+        existing = await payment_repository.get(payment_id, user["company_id"])
+        if not existing:
+            raise HTTPException(status_code=404, detail="Transaction not found")
+        await require_site_access(existing["site_id"], user, write=True)
+        voided = await payment_repository.void(payment_id, user["company_id"], {
+            "status": "VOIDED", "voided_at": now_iso(), "voided_by": user["id"], "void_reason": reason,
+        })
+        if not voided:
+            raise HTTPException(status_code=409, detail="This transaction has already been voided")
+        await audit_repository.log(
+            "PAYMENT_VOIDED", "Financial transaction voided", actor_id=user["id"],
+            company_id=user["company_id"], account_id=payment_id, outcome="SUCCESS",
+        )
+        return voided
 
 
 payment_service = PaymentService()
