@@ -40,30 +40,42 @@ class DesignWalletService:
         if wallet:
             return wallet
 
-        # The canonical catalog is also used by subscription fulfilment. This
-        # keeps legacy PRO records compatible without silently giving Premium
-        # customers free-plan credits.
-        credits = plan_details(canonical_plan(plan))["monthly_design_credits"]
-
-        wallet = await design_wallet_repository.create(
-            {
-                "company_id": company_id,
-                "credits": credits,
-            }
-        )
-
-        await design_transaction_repository.create(
-            {
-                "company_id": company_id,
-                "type": "WELCOME",
-                "credits": credits,
-                "description": "Welcome Credits",
-            }
+        wallet = await design_wallet_repository.ensure_wallet(
+            company_id
         )
 
         return wallet
 
     # ==========================================
+
+    async def grant_welcome(self, company_id: str):
+        from core import db
+        from datetime import datetime, timezone
+        from uuid import uuid4
+
+        wallet = await design_wallet_repository.grant_welcome_credits(
+            company_id
+        )
+
+        await db.design_transactions.update_one(
+            {
+                "_id": f"welcome-credit:{company_id}"
+            },
+            {
+                "$setOnInsert": {
+                    "id": str(uuid4()),
+                    "company_id": company_id,
+                    "type": "WELCOME",
+                    "source": "PROMOTIONAL",
+                    "credits": 25,
+                    "description": "One-time Welcome Credits",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+
+        return wallet
 
     async def balance(
         self,
@@ -85,7 +97,16 @@ class DesignWalletService:
         ))
         available = max(0, int(wallet.get("credits") or 0))
         return {
-            **wallet,
+            **{
+                key: wallet[key]
+                for key in (
+                    "company_id",
+                    "credits",
+                    "created_at",
+                    "updated_at",
+                )
+                if key in wallet
+            },
             "available_credits": available,
             "credit_breakdown": {
                 "subscription": max(0, int(wallet.get("subscription_credits") or 0)),
@@ -98,6 +119,118 @@ class DesignWalletService:
         }
 
     # ==========================================
+
+    async def record_generation_transaction(
+        self,
+        company_id: str,
+        operation_id: str,
+        kind: str,
+        credits: int,
+        reason: str,
+        allocation: dict,
+    ):
+        from core import db
+        from datetime import datetime, timezone
+        from uuid import uuid4
+
+        await db.design_transactions.update_one(
+            {
+                "_id": f"generation:{company_id}:{operation_id}:{kind}"
+            },
+            {
+                "$setOnInsert": {
+                    "id": str(uuid4()),
+                    "company_id": company_id,
+                    "operation_id": operation_id,
+                    "type": kind,
+                    "credits": credits,
+                    "description": reason,
+                    "allocation": allocation,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+            upsert=True,
+        )
+
+    async def begin_generation(
+        self,
+        company_id: str,
+        credits: int,
+        reason: str,
+        operation_id: str,
+    ):
+        await design_wallet_repository.ensure_wallet(company_id)
+
+        allocation = await design_wallet_repository.deduct_with_allocation(
+            company_id,
+            credits,
+            operation_id=operation_id,
+        )
+
+        if allocation is None:
+            raise InsufficientCreditsError(
+                "Insufficient AI credits. Please purchase additional credits."
+            )
+
+        try:
+            await self.record_generation_transaction(
+                company_id,
+                operation_id,
+                "USAGE",
+                -credits,
+                reason,
+                allocation,
+            )
+        except Exception:
+            await self.refund_generation(
+                company_id,
+                operation_id,
+                "Refund after transaction recording failure",
+            )
+            raise
+
+        return operation_id
+
+    async def complete_generation(
+        self,
+        company_id: str,
+        operation_id: str,
+    ):
+        return await design_wallet_repository.complete_operation(
+            company_id,
+            operation_id,
+        )
+
+    async def refund_generation(
+        self,
+        company_id: str,
+        operation_id: str,
+        reason: str,
+    ):
+        operation = await design_wallet_repository.refund_operation(
+            company_id,
+            operation_id,
+        )
+
+        await self.record_generation_transaction(
+            company_id,
+            operation_id,
+            "USAGE",
+            -operation["credits"],
+            "AI generation debit",
+            operation["allocation"],
+        )
+
+        await self.record_generation_transaction(
+            company_id,
+            operation_id,
+            "REFUND",
+            operation["credits"],
+            reason,
+            operation["allocation"],
+        )
+
+        return operation
 
     async def consume(
     self,

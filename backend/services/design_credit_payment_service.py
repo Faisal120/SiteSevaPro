@@ -281,7 +281,13 @@ class DesignCreditPaymentService:
             })
         except DuplicateKeyError:
             existing = await db.design_credit_adjustments.find_one({"idempotency_key": idempotency_key}, {"_id": 0})
-            if not existing or existing.get("company_id") != company_id or existing.get("actor_id") != actor_id:
+            if (
+                not existing
+                or existing.get("company_id") != company_id
+                or existing.get("actor_id") != actor_id
+                or existing.get("credits") != credits
+                or existing.get("reason") != reason
+            ):
                 raise HTTPException(409, "Adjustment idempotency key is already in use")
             if existing.get("status") == "APPLIED":
                 wallet = await db.design_wallets.find_one({"company_id": company_id}, {"_id": 0})
@@ -291,7 +297,7 @@ class DesignCreditPaymentService:
             raise HTTPException(503, "Credit adjustment could not be recorded")
         adjustment_id = adjustment["adjustment_id"]
         wallet = await db.design_wallets.find_one_and_update(
-            {"company_id": company_id, "manual_adjustment_ids": {"$ne": adjustment_id}, **({"credits": {"$gte": abs(credits)}} if credits < 0 else {})},
+            {"company_id": company_id, "manual_adjustment_ids": {"$ne": adjustment_id}, **({"credits": {"$gte": abs(credits)}, "manual_credits": {"$gte": abs(credits)}} if credits < 0 else {})},
             {"$inc": {"credits": credits, "manual_credits": credits}, "$addToSet": {"manual_adjustment_ids": adjustment_id}, "$set": {"updated_at": now_iso()}},
             return_document=ReturnDocument.AFTER,
         )

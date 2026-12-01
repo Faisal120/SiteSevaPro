@@ -269,13 +269,28 @@ class RazorpayPaymentService:
             return existing
         now = _utc_now()
         current_expiry = _as_utc((existing or {}).get("expires_at") or (existing or {}).get("trial_expiry"))
-        start = current_expiry if (existing or {}).get("status") == "ACTIVE" and current_expiry and current_expiry > now else now
+        previous = existing or {}
+        active_paid_validity = (
+            previous.get("status") == "ACTIVE"
+            and not previous.get("trial")
+            and previous.get("trial_type") != "PREMIUM"
+            and str(previous.get("plan", "")).upper() != "FREE"
+            and (previous.get("amount") or 0) > 0
+            and current_expiry is not None
+            and current_expiry > now
+        )
+        start = current_expiry if active_paid_validity else now
         expires = start + timedelta(days=30)
         details = plan_details(payment["plan"])
         update = {
             "$set": {"company_id": payment["company_id"], "plan": payment["plan"], "status": "ACTIVE", "started_at": now_iso(), "expires_at": expires.isoformat(), "amount": payment["amount"], "max_sites": details["max_sites"], "max_supervisors": details["max_supervisors"], "storage_gb": details["storage_gb"], "trial": False, "updated_at": now_iso()},
             "$addToSet": {"applied_payment_ids": payment["id"]},
         }
+        update["$unset"] = {
+            "trial_type": "",
+            "trial_expiry": "",
+        }
+
         if payment.get("promotion"):
             update["$set"].update({
                 "founding_offer": True,

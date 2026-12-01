@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends
 
-from core import get_current_user
+from core import require_roles
 
 from models.design import DesignCreate
 
@@ -15,7 +15,7 @@ router = APIRouter(
 @router.get("")
 async def list_designs(
 
-    user=Depends(get_current_user),
+    user=Depends(require_roles("CONTRACTOR")),
 
 ):
 
@@ -29,7 +29,7 @@ async def create_design(
 
     body: DesignCreate,
 
-    user=Depends(get_current_user),
+    user=Depends(require_roles("CONTRACTOR")),
 
 ):
 
@@ -44,7 +44,7 @@ async def design(
 
     design_id: str,
 
-    user=Depends(get_current_user),
+    user=Depends(require_roles("CONTRACTOR")),
 
 ):
 
@@ -59,7 +59,7 @@ async def delete(
 
     design_id: str,
 
-    user=Depends(get_current_user),
+    user=Depends(require_roles("CONTRACTOR")),
 
 ):
 

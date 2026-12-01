@@ -23,7 +23,7 @@ class DesignRepository:
     self,
     document: dict,
 ):
-        document["id"] = str(uuid.uuid4())
+        document.setdefault("id", str(uuid.uuid4()))
         document["created_at"] = datetime.utcnow().isoformat()
         document["updated_at"] = datetime.utcnow().isoformat()
 
