@@ -41,14 +41,19 @@ sudo -u siteseva /opt/siteseva/venv/bin/python backend/scripts/migrate_subscript
   - `founding_offer_company_claims(status, expires_at)`;
   - `premium_trial_credit_grants.trial_marker` unique;
   - TTL `premium_trial_credit_grants.lease_expires_at`;
+  - `premium_trial_claims.company_id` unique;
+  - `premium_trial_claims(status, lease_expires_at)`;
   - sparse-unique `design_transactions.premium_trial_marker`.
 
-If company claims are duplicated, index creation is blocked and the report identifies the condition without changing data. Resolve those records under a reviewed data-change ticket, then rerun the dry-run.
+If founding-offer company claims or Premium-trial claims are duplicated, index creation is blocked and the report identifies the condition without changing data. Resolve those records under a reviewed data-change ticket, then rerun the dry-run.
 
 ## Trial and promotion safety
 
 - An active paid Starter, Premium, Enterprise, or legacy `PRO` agreement is never overwritten by a Premium trial.
-- Trial credits use a durable company marker and can recover after a worker crash without a duplicate grant.
+- Trial activation first acquires a company-unique leased claim. A concurrent
+  request is rejected; an expired/interrupted claim can resume only its own
+  existing trial record. Trial credits use a separate durable company marker
+  and can recover after a worker crash without a duplicate grant.
 - Invalid/missing expiry data on a record explicitly marked as a Premium trial is downgraded to Free at entitlement evaluation; paid legacy records with malformed expiry are preserved for review rather than guessed at.
 - The first promotion reservation consumes a numbered slot only after an explicit claim; later eligible periods are tied to the redeemed company commitment. Failed, abandoned, duplicate, or unverified orders do not consume a period.
 - A captured payment whose reservation was replaced is retained as `REFUND_REVIEW_REQUIRED`; it is never silently lost or used to create an entitlement.

@@ -82,6 +82,7 @@ def mongo_db(monkeypatch, mongo_event_loop):
         run(mongo_event_loop, database.founding_offer_slots.create_index("id", unique=True))
         run(mongo_event_loop, database.founding_offer_company_claims.create_index("company_id", unique=True))
         run(mongo_event_loop, database.premium_trial_credit_grants.create_index("trial_marker", unique=True))
+        run(mongo_event_loop, database.premium_trial_claims.create_index("company_id", unique=True))
         run(mongo_event_loop, database.design_transactions.create_index("premium_trial_marker", unique=True, sparse=True))
         run(mongo_event_loop, database.subscription_settings.create_index("id", unique=True))
         run(mongo_event_loop, database.design_credit_payments.create_index("id", unique=True))
@@ -463,6 +464,38 @@ def test_concurrent_trial_activation_grants_credits_exactly_once(mongo_db, mongo
         assert wallet["credits"] == 250
         assert await mongo_db.design_transactions.count_documents({"premium_trial_marker": "premium-trial:concurrent-trial"}) == 1
         assert await mongo_db.premium_trial_credit_grants.count_documents({"trial_marker": "premium-trial:concurrent-trial", "status": "APPLIED"}) == 1
+    run(mongo_event_loop, scenario())
+
+
+def test_expired_trial_claim_recovers_without_changing_original_trial_or_granting_twice(mongo_db, mongo_event_loop, monkeypatch):
+    async def scenario():
+        monkeypatch.setenv("PREMIUM_TRIAL_ENABLED", "true")
+        monkeypatch.setenv("PREMIUM_TRIAL_AI_CREDITS", "250")
+        started = datetime.now(timezone.utc) - timedelta(minutes=2)
+        expiry = started + timedelta(days=15)
+        await mongo_db.premium_trial_claims.insert_one({
+            "company_id": "recovered-trial", "claim_id": "trial-claim-recovery", "actor_id": "admin-1",
+            "status": "PROCESSING", "created_at": started.isoformat(),
+            "lease_expires_at": datetime.now(timezone.utc) - timedelta(seconds=1),
+        })
+        await mongo_db.subscriptions.insert_one({
+            "id": "subscription:recovered-trial", "company_id": "recovered-trial", "plan": "PREMIUM",
+            "status": "ACTIVE", "trial": True, "trial_type": "PREMIUM", "amount": 0,
+            "premium_trial_used_at": started.isoformat(), "premium_trial_claim_id": "trial-claim-recovery",
+            "trial_started_at": started.isoformat(), "trial_expiry": expiry.isoformat(), "expires_at": expiry.isoformat(),
+        })
+        result = await subscription_module.SubscriptionService().activate_premium_trial("recovered-trial", "admin-2")
+        assert result["premium_trial_claim_id"] == "trial-claim-recovery"
+        assert result["trial_started_at"] == started.isoformat()
+        assert result["trial_expiry"] == expiry.isoformat()
+        wallet = await mongo_db.design_wallets.find_one({"company_id": "recovered-trial"})
+        assert wallet["credits"] == 250
+        assert await mongo_db.design_transactions.count_documents({"premium_trial_marker": "premium-trial:recovered-trial"}) == 1
+        claim = await mongo_db.premium_trial_claims.find_one({"company_id": "recovered-trial"})
+        assert claim["status"] == "APPLIED"
+        with pytest.raises(HTTPException) as error:
+            await subscription_module.SubscriptionService().activate_premium_trial("recovered-trial", "admin-3")
+        assert error.value.status_code == 409
     run(mongo_event_loop, scenario())
 
 

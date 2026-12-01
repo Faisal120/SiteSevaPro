@@ -178,21 +178,25 @@ class SubscriptionService:
             raise HTTPException(402, f"{entitlements['display_name']} plan allows only {limit} supervisor account(s). Upgrade your subscription.")
 
     async def activate_premium_trial(self, company_id: str, actor_id: str) -> dict[str, Any]:
+        """Grant one recoverable Premium trial, with a company-unique claim.
+
+        ``subscriptions`` intentionally has legacy records without a unique
+        company index, so an upsert alone cannot serialise two first-time
+        requests.  The dedicated claim has a unique company index and lease:
+        it is the concurrency boundary for both a new trial and recovery of a
+        process interrupted after subscription mutation or credit grant.
+        """
         settings = premium_trial_settings()
         if not settings["enabled"]:
             raise HTTPException(409, "Premium trial is not currently available")
         existing = await self.effective_subscription(company_id)
         if existing and self._is_active_paid_subscription(existing):
             raise HTTPException(409, "An active paid subscription cannot be replaced with a trial")
-        if existing and existing.get("premium_trial_used_at"):
-            # A retry must resume a partial credit grant, not overwrite the
-            # current entitlement or issue a second trial.
-            if (
-                existing.get("trial") is True
-                or canonical_plan(existing.get("expired_trial_plan")) == "PREMIUM"
-            ) and int(existing.get("amount") or 0) == 0:
-                await self._apply_trial_credits(existing, settings)
+
+        claim = await self._claim_premium_trial(company_id, actor_id)
+        if not claim:
             raise HTTPException(409, "This company has already used its Premium trial")
+
         now = _now()
         expires = now + timedelta(days=settings["days"])
         premium = plan_details("PREMIUM")
@@ -201,29 +205,109 @@ class SubscriptionService:
             "company_id": company_id, "plan": "PREMIUM", "status": "ACTIVE", "trial": True,
             "trial_type": "PREMIUM", "trial_started_at": now.isoformat(), "trial_expiry": expires.isoformat(),
             "expires_at": expires.isoformat(), "premium_trial_used_at": now_iso(), "trial_granted_by": actor_id,
+            "premium_trial_claim_id": claim["claim_id"],
             "max_sites": premium["max_sites"], "max_supervisors": premium["max_supervisors"],
             "storage_gb": premium["storage_gb"], "amount": 0, "updated_at": now_iso(),
         }
-        filter_query = {
-            "company_id": company_id,
-            "premium_trial_used_at": {"$exists": False},
-            "$or": [
-                {"status": {"$ne": "ACTIVE"}},
-                {"plan": {"$in": ["FREE", None]}},
-                {"trial": True},
-            ],
-        }
         try:
-            result = await db.subscriptions.find_one_and_update(
-                filter_query, {"$set": record, "$setOnInsert": {"created_at": now_iso()}},
-                upsert=True, return_document=ReturnDocument.AFTER,
+            # Re-read after claiming. This closes the check/write window for
+            # a paid or legacy-PRO entitlement that appeared concurrently.
+            current = await self.effective_subscription(company_id)
+            if current and self._is_active_paid_subscription(current):
+                await self._finish_trial_claim(claim, "REJECTED", "ACTIVE_PAID_SUBSCRIPTION")
+                raise HTTPException(409, "An active paid subscription cannot be replaced with a trial")
+
+            raw = await db.subscriptions.find_one({"company_id": company_id})
+            if raw and raw.get("premium_trial_used_at"):
+                # Only the owner of a stale/expired lease may resume the
+                # same in-flight trial. Historical used trials stay immutable.
+                if raw.get("premium_trial_claim_id") != claim["claim_id"]:
+                    await self._finish_trial_claim(claim, "REJECTED", "TRIAL_ALREADY_USED")
+                    raise HTTPException(409, "This company has already used its Premium trial")
+                result = raw
+            elif raw:
+                result = await db.subscriptions.find_one_and_update(
+                    {
+                        "_id": raw["_id"],
+                        "premium_trial_used_at": {"$exists": False},
+                        "$nor": [
+                            {"status": "ACTIVE", "amount": {"$gt": 0}},
+                            {"status": "ACTIVE", "trial": {"$ne": True}, "plan": {"$in": ["STARTER", "PREMIUM", "ENTERPRISE", "PRO"]}},
+                        ],
+                    },
+                    {"$set": record}, return_document=ReturnDocument.AFTER,
+                )
+                if not result:
+                    await self._finish_trial_claim(claim, "REJECTED", "SUBSCRIPTION_NOT_ELIGIBLE")
+                    raise HTTPException(409, "An active paid subscription cannot be replaced with a trial")
+            else:
+                try:
+                    await db.subscriptions.insert_one({**record, "created_at": now_iso()})
+                except DuplicateKeyError:
+                    # The deterministic subscription id is another durable
+                    # guard. Only our own interrupted write is recoverable.
+                    result = await db.subscriptions.find_one({"id": record["id"]})
+                    if not result or result.get("premium_trial_claim_id") != claim["claim_id"]:
+                        await self._finish_trial_claim(claim, "REJECTED", "SUBSCRIPTION_CREATE_CONFLICT")
+                        raise HTTPException(409, "This company has already used its Premium trial")
+                else:
+                    result = await db.subscriptions.find_one({"id": record["id"]})
+
+            await self._apply_trial_credits(result, settings)
+            await self._finish_trial_claim(claim, "APPLIED")
+            return {key: value for key, value in result.items() if key != "_id"}
+        except HTTPException:
+            # A business rejection above was finalized explicitly. A transient
+            # grant failure remains recoverable by a later call, while an
+            # active request retains its lease and cannot be raced.
+            await db.premium_trial_claims.update_one(
+                {"company_id": company_id, "claim_id": claim["claim_id"], "status": "PROCESSING"},
+                {"$set": {"status": "PENDING", "last_error_at": now_iso()}, "$unset": {"lease_expires_at": ""}},
             )
-        except DuplicateKeyError as error:
-            raise HTTPException(409, "This company has already used its Premium trial") from error
-        if not result:
-            raise HTTPException(409, "This company has already used its Premium trial")
-        await self._apply_trial_credits(result, settings)
-        return {key: value for key, value in result.items() if key != "_id"}
+            raise
+        except Exception:
+            await db.premium_trial_claims.update_one(
+                {"company_id": company_id, "claim_id": claim["claim_id"], "status": "PROCESSING"},
+                {"$set": {"status": "PENDING", "last_error_at": now_iso()}, "$unset": {"lease_expires_at": ""}},
+            )
+            raise
+
+    async def _claim_premium_trial(self, company_id: str, actor_id: str) -> dict | None:
+        """Acquire the single company trial claim or resume an expired lease."""
+        now = _now()
+        claim_id = new_id()
+        try:
+            await db.premium_trial_claims.insert_one({
+                "company_id": company_id, "claim_id": claim_id, "actor_id": actor_id,
+                "status": "PROCESSING", "created_at": now_iso(),
+                "lease_expires_at": now + timedelta(seconds=300),
+            })
+            return {"company_id": company_id, "claim_id": claim_id}
+        except DuplicateKeyError:
+            pass
+        resumed = await db.premium_trial_claims.find_one_and_update(
+            {
+                "company_id": company_id,
+                "$or": [
+                    {"status": {"$in": ["PENDING", "FAILED"]}},
+                    {"status": "PROCESSING", "lease_expires_at": {"$lte": now}},
+                ],
+            },
+            {"$set": {"status": "PROCESSING", "actor_id": actor_id, "recovered_at": now_iso(), "lease_expires_at": now + timedelta(seconds=300)}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not resumed:
+            return None
+        return {"company_id": company_id, "claim_id": resumed["claim_id"]}
+
+    async def _finish_trial_claim(self, claim: dict, status: str, reason: str | None = None) -> None:
+        update = {"status": status, "updated_at": now_iso()}
+        if reason:
+            update["reason"] = reason
+        await db.premium_trial_claims.update_one(
+            {"company_id": claim["company_id"], "claim_id": claim["claim_id"]},
+            {"$set": update, "$unset": {"lease_expires_at": ""}},
+        )
 
     @staticmethod
     def _is_active_paid_subscription(subscription: dict) -> bool:

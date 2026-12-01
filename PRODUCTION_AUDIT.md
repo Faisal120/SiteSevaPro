@@ -96,3 +96,13 @@ Audit date: 2026-11-25. Scope: backend, React web, `mobile`, `studio-mobile`, de
 - `frontend/npm test -- --watchAll=false --runInBand`: **8 passed, 0 failed**.
 - `frontend/npm run build`: passed.
 - The complete backend command recorded **53 passed, 23 errors**. All 23 are intentionally fail-closed real-Mongo integration fixtures: no `MONGO_INTEGRATION_URL` was supplied. A subsequent explicit attempt against `mongodb://127.0.0.1:27018` failed before test execution because this sandbox denies local socket connections (`PermissionError: Operation not permitted`). No production database was contacted and these tests were not replaced with mocks.
+
+## VPS real-Mongo follow-up — 2026-12-01
+
+The Hostinger isolated-disposable MongoDB run against commit `1f54c39` reported **68 passed, 2 failed, 6 errors**. It did not use production MongoDB.
+
+| Severity | Finding | Fix | Local verification |
+| --- | --- | --- | --- |
+| Critical | Two concurrent first-time Premium-trial requests could both succeed because the legacy `subscriptions` collection does not enforce unique `company_id`, so competing upserts could each create/update an eligible document. | Added `premium_trial_claims`, keyed by a unique company index and protected by a processing lease. Only the lease owner can create or resume its trial; expired claims recover the same immutable trial record and its existing credit marker. | Focused suite: 53 passed. New real-Mongo tests cover concurrent activation and interrupted-claim recovery; they require VPS rerun. |
+| Medium | Public catalogue route-contract test imported `main` without providing values required only for Cloudinary module configuration. | The test now supplies inert monkeypatched Cloudinary values before import; production startup validation is unchanged. | `test_public_catalog_route_has_no_auth_dependency` passed locally. |
+| Infrastructure | Six VPS integration tests lost their disposable MongoDB connection. | No application code was changed to mask these errors. Investigate the VPS Docker/MongoDB logs, memory limit, OOM events, replica/container health and test-container lifecycle separately. | Still requires VPS execution after infrastructure remediation. |

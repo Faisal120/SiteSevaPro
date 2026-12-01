@@ -1142,6 +1142,10 @@ async def on_start():
         await db.subscription_credit_grants.create_index("payment_id", unique=True)
         await db.premium_trial_credit_grants.create_index("trial_marker", unique=True)
         await db.premium_trial_credit_grants.create_index("lease_expires_at", expireAfterSeconds=0)
+        # Unlike legacy subscription records, trial claims are a new isolated
+        # concurrency boundary and may safely require one document/company.
+        await db.premium_trial_claims.create_index("company_id", unique=True)
+        await db.premium_trial_claims.create_index([("status", 1), ("lease_expires_at", 1)])
         await db.design_transactions.create_index("subscription_payment_id", unique=True, sparse=True)
         await db.design_transactions.create_index("premium_trial_marker", unique=True, sparse=True)
         await db.design_transactions.create_index("credit_purchase_payment_id", unique=True, sparse=True)

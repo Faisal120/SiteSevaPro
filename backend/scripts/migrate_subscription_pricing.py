@@ -33,16 +33,29 @@ async def _ensure_indexes(database, report: dict, *, apply: bool) -> None:
         {"$limit": 20},
     ]).to_list(length=20)
     report["duplicate_company_claims"] = len(duplicate_claims)
+    duplicate_trial_claims = await database.premium_trial_claims.aggregate([
+        {"$group": {"_id": "$company_id", "count": {"$sum": 1}}},
+        {"$match": {"_id": {"$ne": None}, "count": {"$gt": 1}}},
+        {"$limit": 20},
+    ]).to_list(length=20)
+    report["duplicate_premium_trial_claims"] = len(duplicate_trial_claims)
     if duplicate_claims:
         report["index_blockers"].append(
             "founding_offer_company_claims has duplicate company_id documents; review them before creating its unique index"
         )
+    if duplicate_trial_claims:
+        report["index_blockers"].append(
+            "premium_trial_claims has duplicate company_id documents; review them before creating its unique index"
+        )
+    if duplicate_claims or duplicate_trial_claims:
         return
     report["indexes_to_create"] = [
         "founding_offer_company_claims.company_id (unique)",
         "founding_offer_company_claims.status + expires_at",
         "premium_trial_credit_grants.trial_marker (unique)",
         "premium_trial_credit_grants.lease_expires_at (TTL)",
+        "premium_trial_claims.company_id (unique)",
+        "premium_trial_claims.status + lease_expires_at",
         "design_transactions.premium_trial_marker (unique sparse)",
     ]
     if not apply:
@@ -51,6 +64,8 @@ async def _ensure_indexes(database, report: dict, *, apply: bool) -> None:
     await database.founding_offer_company_claims.create_index([("status", 1), ("expires_at", 1)])
     await database.premium_trial_credit_grants.create_index("trial_marker", unique=True)
     await database.premium_trial_credit_grants.create_index("lease_expires_at", expireAfterSeconds=0)
+    await database.premium_trial_claims.create_index("company_id", unique=True)
+    await database.premium_trial_claims.create_index([("status", 1), ("lease_expires_at", 1)])
     await database.design_transactions.create_index("premium_trial_marker", unique=True, sparse=True)
     report["indexes_created"] = len(report["indexes_to_create"])
 
@@ -71,6 +86,7 @@ async def run(*, apply: bool, confirmed_database: str | None) -> dict:
         "database": database_name,
         "subscriptions_catalogued": 0,
         "legacy_pro_records_preserved": 0,
+        "duplicate_premium_trial_claims": 0,
         "trial_records_reviewed": 0,
         "trial_records_with_malformed_expiry": 0,
         "founding_slots_updated": 0,

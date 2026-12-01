@@ -30,10 +30,15 @@ def test_ai_credit_packs_require_explicit_valid_server_configuration(monkeypatch
     assert ai_credit_pack("BAD") is None
 
 
-def test_public_catalog_route_has_no_auth_dependency():
+def test_public_catalog_route_has_no_auth_dependency(monkeypatch):
     # This is deliberately a route-contract check: the marketing pricing page
     # must be usable before login, while /subscription/plans remains protected
-    # for compatibility.
+    # for compatibility. The route module configures Cloudinary at import
+    # time, so provide inert values locally rather than relying on a developer
+    # or VPS environment file. No provider operation is invoked by this test.
+    monkeypatch.setenv("CLOUDINARY_CLOUD_NAME", "test-cloud")
+    monkeypatch.setenv("CLOUDINARY_API_KEY", "test-key")
+    monkeypatch.setenv("CLOUDINARY_API_SECRET", "test-secret")
     from main import api
 
     catalog = next(route for route in api.routes if getattr(route, "path", None) == "/api/subscription/catalog")
