@@ -25,11 +25,31 @@ from services import razorpay_payment_service as payment_module
 from services import subscription_service as subscription_module
 from services import design_credit_payment_service as credit_module
 from services.plan_catalog import plan_details
+from scripts import migrate_design_credit_ledger as credit_ledger_migration
+from scripts import migrate_subscription_pricing as pricing_migration
 
 
 def run(loop: asyncio.AbstractEventLoop, awaitable):
     """Run every integration coroutine on the Motor client's dedicated loop."""
     return loop.run_until_complete(awaitable)
+
+
+class _NonClosingMongoClient:
+    """Lets a migration test reuse its disposable fixture client safely."""
+
+    def __init__(self, client):
+        self._client = client
+
+    @property
+    def admin(self):
+        return self._client.admin
+
+    def __getitem__(self, name):
+        return self._client[name]
+
+    def close(self):
+        # The fixture owns cleanup after assertions have read the database.
+        return None
 
 
 @pytest.fixture
