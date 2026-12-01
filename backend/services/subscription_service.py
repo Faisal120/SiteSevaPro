@@ -119,7 +119,11 @@ class SubscriptionService:
                 "max_sites": free["max_sites"], "max_supervisors": free["max_supervisors"],
                 "storage_gb": free["storage_gb"], "updated_at": now_iso(),
             },
-            "$unset": {"expires_at": "", "trial_expiry": ""},
+            "$unset": {
+                "expires_at": "",
+                "trial_expiry": "",
+                "trial_type": "",
+            },
         }
         if invalid_expiry:
             update["$set"]["trial_expiry_invalid"] = True

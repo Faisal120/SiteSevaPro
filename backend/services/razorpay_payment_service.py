@@ -270,17 +270,16 @@ class RazorpayPaymentService:
         now = _utc_now()
         current_expiry = _as_utc((existing or {}).get("expires_at") or (existing or {}).get("trial_expiry"))
         previous = existing or {}
-        same_paid_renewal = (
+        active_paid_validity = (
             previous.get("status") == "ACTIVE"
             and not previous.get("trial")
-            and str(previous.get("plan", "")).upper()
-                == str(payment["plan"]).upper()
-            and str(payment["plan"]).upper() != "FREE"
+            and previous.get("trial_type") != "PREMIUM"
+            and str(previous.get("plan", "")).upper() != "FREE"
             and (previous.get("amount") or 0) > 0
             and current_expiry is not None
             and current_expiry > now
         )
-        start = current_expiry if same_paid_renewal else now
+        start = current_expiry if active_paid_validity else now
         expires = start + timedelta(days=30)
         details = plan_details(payment["plan"])
         update = {

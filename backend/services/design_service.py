@@ -78,10 +78,6 @@ class DesignService:
 
         # AI generation access is credit-based for all plans.
         company_id = user["company_id"]
-        operation_id = await self._begin_credit_operation(
-            company_id, credits, f"{body.design_type} Design"
-        )
-
         design = {
             "company_id": user["company_id"],
             "project_name": body.project_name,
@@ -93,7 +89,13 @@ class DesignService:
             "outputs": {},
         }
 
-        design_id = None
+        operation_id = await self._begin_credit_operation(
+            company_id, credits, f"{body.design_type} Design"
+        )
+
+        design_id = str(uuid4())
+        design["id"] = design_id
+
         try:
             design["credit_operation_id"] = operation_id
             design = await design_repository.create(design)
@@ -144,13 +146,23 @@ class DesignService:
             }
 
 
-            await design_repository.update(
-                design["id"],
+            result = await db.designs.update_one(
                 {
-                    "status": DESIGN_COMPLETED,
-                    "outputs": outputs,
+                    "id": design_id,
+                    "company_id": company_id,
+                    "credit_operation_id": operation_id,
+                    "status": DESIGN_PROCESSING,
+                },
+                {
+                    "$set": {
+                        "status": DESIGN_COMPLETED,
+                        "outputs": outputs,
+                    }
                 },
             )
+
+            if result.matched_count != 1:
+                raise RuntimeError("Design output could not be saved")
 
             design["status"] = DESIGN_COMPLETED
             design["outputs"] = outputs
