@@ -34,32 +34,52 @@ from services.technical_drawing_service import technical_drawing_service
 from services.cad_pdf_service import cad_pdf_service
 from services.three_d_renderer import three_d_renderer
 from copy import copy
+from uuid import uuid4
+from fastapi import HTTPException
+from core import db
+from services.design_wallet_service import InsufficientCreditsError
 
 class DesignService:
+
+    async def _begin_credit_operation(self, company_id, credits, reason):
+        operation_id = uuid4().hex
+        try:
+            await design_wallet_service.begin_generation(
+                company_id, credits, reason, operation_id
+            )
+        except InsufficientCreditsError as error:
+            raise HTTPException(402, str(error)) from error
+        return operation_id
+
 
     async def create(
     self,
     user,
     body,
 ):
+        if body.design_type not in {"2D", "3D"}:
+            raise HTTPException(422, "Unsupported design type")
+
+        site = await db.sites.find_one(
+            {
+                "id": body.site_id,
+                "company_id": user["company_id"],
+            },
+            {"_id": 1},
+        )
+
+        if not site:
+            raise HTTPException(404, "Site not found")
+
         credits = COST_2D
 
         if body.design_type == "3D":
             credits = COST_3D
 
-        plan = await subscription_repository.get_plan(
-            user["company_id"]
-        )
-
-        if body.design_type == "3D":
-            await subscription_service.require_feature(user["company_id"], "floor_plan_3d")
-        else:
-            await subscription_service.require_feature(user["company_id"], "floor_plan_2d")
-
-        await design_wallet_service.consume(
-            user["company_id"],
-            credits,
-            f"{body.design_type} Design",
+        # AI generation access is credit-based for all plans.
+        company_id = user["company_id"]
+        operation_id = await self._begin_credit_operation(
+            company_id, credits, f"{body.design_type} Design"
         )
 
         design = {
@@ -73,11 +93,11 @@ class DesignService:
             "outputs": {},
         }
 
-        design = await design_repository.create(
-            design
-        )
-
+        design_id = None
         try:
+            design["credit_operation_id"] = operation_id
+            design = await design_repository.create(design)
+            design_id = design["id"]
 
             # -------------------------------
             # Generate Design
@@ -134,45 +154,115 @@ class DesignService:
 
             design["status"] = DESIGN_COMPLETED
             design["outputs"] = outputs
-            return design
 
-        except Exception as e:
+        except Exception:
+            # Check whether output was committed before refunding.
+            if design_id:
+                saved = await design_repository.get_by_id(
+                    design_id, company_id
+                )
+                if saved and saved.get("status") == DESIGN_COMPLETED:
+                    await design_wallet_service.complete_generation(
+                        company_id, operation_id
+                    )
+                    return saved
 
-            await design_repository.update(
-                design["id"],
-                {
-                    "status": DESIGN_FAILED,
-                    "error": str(e),
-                },
+            await design_wallet_service.refund_generation(
+                company_id, operation_id,
+                "Refund for failed floor plan generation"
             )
 
-            await design_wallet_service.refund(
-                user["company_id"],
-                credits,
-                f"Refund for failed {body.design_type} design · {design['id']}",
-            )
-
+            if design_id:
+                await design_repository.update(
+                    design_id, {"status": DESIGN_FAILED}
+                )
             raise
+
+        await design_wallet_service.complete_generation(
+            company_id, operation_id
+        )
+        return design
 
     async def generate_3d(self, user, design_id, floor_number: int):
         design = await design_repository.get_by_id(design_id, user["company_id"])
         if not design:
             raise ValueError("Approved 2D plan not found.")
-        plan = await subscription_repository.get_plan(user["company_id"])
-        await subscription_service.require_feature(user["company_id"], "floor_plan_3d")
         floor_plans = (design.get("outputs") or {}).get("floor_plans") or []
         selected = next((item for item in floor_plans if item["floor_number"] == floor_number), None)
         if not selected:
             raise ValueError("Select a generated 2D floor before creating its 3D plan.")
-        await design_wallet_service.consume(user["company_id"], COST_3D, f"3D plan · {selected['label']}")
-        svg = three_d_renderer.render(selected["layout"], floor_number)
-        outputs = design.get("outputs") or {}
-        three_d = outputs.get("three_d") or {}
-        three_d[str(floor_number)] = {"floor_number": floor_number, "label": selected["label"], "svg": svg}
-        outputs["three_d"] = three_d
-        await design_repository.update(design_id, {"outputs": outputs})
-        design["outputs"] = outputs
-        return design
+        company_id = user["company_id"]
+        path = f"outputs.three_d.{floor_number}"
+
+        existing = (design.get("outputs") or {}).get(
+            "three_d", {}
+        ).get(str(floor_number))
+
+        if existing:
+            return design
+
+        operation_id = await self._begin_credit_operation(
+            company_id, COST_3D,
+            f"3D plan · {selected['label']}"
+        )
+
+        try:
+            svg = three_d_renderer.render(
+                selected["layout"], floor_number
+            )
+            result = await db.designs.update_one(
+                {
+                    "id": design_id,
+                    "company_id": company_id,
+                    path: {"$exists": False},
+                },
+                {"$set": {
+                    path: {
+                        "floor_number": floor_number,
+                        "label": selected["label"],
+                        "svg": svg,
+                        "credit_operation_id": operation_id,
+                    }
+                }},
+            )
+        except Exception:
+            # An ambiguous database write must be checked
+            # before deciding whether to refund.
+            saved = await design_repository.get_by_id(
+                design_id, company_id
+            )
+            drawing = ((saved or {}).get("outputs") or {}).get(
+                "three_d", {}
+            ).get(str(floor_number), {})
+
+            if drawing.get("credit_operation_id") == operation_id:
+                await design_wallet_service.complete_generation(
+                    company_id, operation_id
+                )
+                return saved
+
+            await design_wallet_service.refund_generation(
+                company_id, operation_id,
+                "Refund for failed 3D generation"
+            )
+            raise
+
+        if result.modified_count == 0:
+            await design_wallet_service.refund_generation(
+                company_id, operation_id,
+                "Duplicate or unavailable 3D drawing"
+            )
+        else:
+            await design_wallet_service.complete_generation(
+                company_id, operation_id
+            )
+
+        saved = await design_repository.get_by_id(
+            design_id, company_id
+        )
+        if not saved:
+            raise HTTPException(404, "Design not found")
+        return saved
 
     async def list(
         self,
@@ -192,7 +282,6 @@ class DesignService:
         drawing_type = drawing_type.upper()
         if drawing_type not in technical_drawing_service.DRAWING_TYPES:
             raise ValueError("Choose electrical, plumbing, column, structural, foundation, or door/window schedule.")
-        await subscription_service.require_feature(user["company_id"], "technical_overlays")
 
         design = await design_repository.get_by_id(
             design_id,
@@ -201,25 +290,72 @@ class DesignService:
         if not design:
             raise ValueError("Floor plan not found.")
 
-        await design_wallet_service.consume(
-            user["company_id"],
-            COST_TECHNICAL_DRAWING,
-            f"{drawing_type.title()} technical drawing",
+        company_id = user["company_id"]
+        path = f"outputs.technical_drawings.{drawing_type}"
+
+        existing = (design.get("outputs") or {}).get(
+            "technical_drawings", {}
+        ).get(drawing_type)
+
+        if existing:
+            return design
+
+        operation_id = await self._begin_credit_operation(
+            company_id, COST_TECHNICAL_DRAWING,
+            f"{drawing_type.title()} technical drawing"
         )
 
-        outputs = design.get("outputs") or {}
-        technical_drawings = outputs.get("technical_drawings") or {}
-        technical_drawings[drawing_type] = technical_drawing_service.render(
-            outputs.get("layout") or {},
-            drawing_type,
-        )
-        outputs["technical_drawings"] = technical_drawings
+        try:
+            drawing = technical_drawing_service.render(
+                (design.get("outputs") or {}).get("layout") or {},
+                drawing_type,
+            )
+            drawing["credit_operation_id"] = operation_id
 
-        updated = await design_repository.update(
-            design_id,
-            {"outputs": outputs},
+            result = await db.designs.update_one(
+                {
+                    "id": design_id,
+                    "company_id": company_id,
+                    path: {"$exists": False},
+                },
+                {"$set": {path: drawing}},
+            )
+        except Exception:
+            saved = await design_repository.get_by_id(
+                design_id, company_id
+            )
+            drawing = ((saved or {}).get("outputs") or {}).get(
+                "technical_drawings", {}
+            ).get(drawing_type, {})
+
+            if drawing.get("credit_operation_id") == operation_id:
+                await design_wallet_service.complete_generation(
+                    company_id, operation_id
+                )
+                return saved
+
+            await design_wallet_service.refund_generation(
+                company_id, operation_id,
+                "Refund for failed technical drawing"
+            )
+            raise
+
+        if result.modified_count == 0:
+            await design_wallet_service.refund_generation(
+                company_id, operation_id,
+                "Duplicate or unavailable technical drawing"
+            )
+        else:
+            await design_wallet_service.complete_generation(
+                company_id, operation_id
+            )
+
+        saved = await design_repository.get_by_id(
+            design_id, company_id
         )
-        return updated
+        if not saved:
+            raise HTTPException(404, "Design not found")
+        return saved
 
     async def get_pdf_drawing(
         self,

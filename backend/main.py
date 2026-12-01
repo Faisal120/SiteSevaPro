@@ -770,7 +770,7 @@ async def get_maps(
 @app.post("/api/maps/generate")
 async def generate_map(
     body: MapRequestIn,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("CONTRACTOR")),
 ):
 
     try:
@@ -784,7 +784,7 @@ async def generate_map(
     return design
 
 @app.post("/api/maps/{design_id}/3d/{floor_number}")
-async def generate_3d_map(design_id: str, floor_number: int, user: dict = Depends(get_current_user)):
+async def generate_3d_map(design_id: str, floor_number: int, user: dict = Depends(require_roles("CONTRACTOR"))):
     try:
         return await design_service.generate_3d(user, design_id, floor_number)
     except InsufficientCreditsError as error:
@@ -797,7 +797,7 @@ async def generate_3d_map(design_id: str, floor_number: int, user: dict = Depend
 async def generate_technical_map(
     design_id: str,
     drawing_type: str,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_roles("CONTRACTOR")),
 ):
     """Generate a billable technical overlay from an approved 2D plan."""
     try:

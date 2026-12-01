@@ -12,6 +12,7 @@ from repositories.company_wallet_repository import company_wallet_repository
 from repositories.notification_repository import notification_repository
 from repositories.audit_repository import audit_repository
 from services.account_security import normalize_phone
+from services.design_wallet_service import design_wallet_service
 
 
 class ProvisioningService:
@@ -243,6 +244,7 @@ class ProvisioningService:
             )
             await self.create_subscription(company["id"])
             await self.create_wallet(company["id"])
+            await design_wallet_service.grant_welcome(company["id"])
             await self.create_notification(company)
             await self.create_audit(company)
         except Exception:
@@ -253,6 +255,13 @@ class ProvisioningService:
                 company_id = company["id"]
                 await db.notifications.delete_many({"company_id": company_id})
                 await db.wallets.delete_many({"company_id": company_id})
+                await db.design_transactions.delete_one({
+                    "_id": f"welcome-credit:{company_id}",
+                    "company_id": company_id,
+                })
+                await db.design_wallets.delete_one({
+                    "company_id": company_id,
+                })
                 await db.subscriptions.delete_many({"company_id": company_id})
                 await db.users.delete_many({"company_id": company_id, "application_id": application.get("id")})
                 await db.companies.delete_one({"id": company_id, "application_id": application.get("id")})
