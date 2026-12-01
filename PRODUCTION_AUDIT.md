@@ -106,3 +106,20 @@ The Hostinger isolated-disposable MongoDB run against commit `1f54c39` reported 
 | Critical | Two concurrent first-time Premium-trial requests could both succeed because the legacy `subscriptions` collection does not enforce unique `company_id`, so competing upserts could each create/update an eligible document. | Added `premium_trial_claims`, keyed by a unique company index and protected by a processing lease. Only the lease owner can create or resume its trial; expired claims recover the same immutable trial record and its existing credit marker. | Focused suite: 53 passed. New real-Mongo tests cover concurrent activation and interrupted-claim recovery; they require VPS rerun. |
 | Medium | Public catalogue route-contract test imported `main` without providing values required only for Cloudinary module configuration. | The test now supplies inert monkeypatched Cloudinary values before import; production startup validation is unchanged. | `test_public_catalog_route_has_no_auth_dependency` passed locally. |
 | Infrastructure | Six VPS integration tests lost their disposable MongoDB connection. | No application code was changed to mask these errors. Investigate the VPS Docker/MongoDB logs, memory limit, OOM events, replica/container health and test-container lifecycle separately. | Still requires VPS execution after infrastructure remediation. |
+
+## Release-blocker hardening follow-up — 2026-12-01
+
+| Severity | Finding | Fix | Verification |
+| --- | --- | --- | --- |
+| High | Pricing used light-only hardcoded text/surface utilities. In dark mode, broad global utility overrides could produce white text on pale surfaces. | Replaced page-local colour utilities with scoped Pricing design tokens for text, borders, cards, offer banner and links. Added responsive grid/spacing and sticky-header-safe section spacing. | Frontend tests and production build passed. Browser automation was unavailable, so 375/768/1024/1440 visual inspection still requires staging browser rerun. |
+| High | The UI advertised Founding Members when the authoritative catalogue reported `enabled: false` or no remaining slots. | Added a fail-closed availability guard: it renders the offer only when the catalogue is loaded, error-free, explicitly enabled and has `remaining > 0`. | Added disabled, enabled, sold-out, loading and failed-catalogue frontend coverage. |
+| Critical | Trial claim recovery had no fencing token; a stale worker could finish a claim after an expired lease was taken over. | Each trial claim now has a lease ID, all release/finalize operations are lease-owned, and Premium-trial activation shares the paid subscription fulfilment company lock. | New real-Mongo stale-worker fencing regression added; requires VPS execution. |
+| High | Pricing migration could mutate records before discovering malformed trials/ambiguous slots, and did not normalize null/empty catalogue versions. | Migration now preflights every blocker before writes, repairs only missing/null/empty catalogue versions, and replaces the unsafe grant TTL with a non-TTL recovery index in confirmed apply mode. | Python compilation and focused tests passed; isolated real-Mongo migration rerun is still required. |
+| Medium | Reserved `example.test` Super Admin configuration could be provisioned and later fail login response serialization. | Startup validates the configured Super Admin email before any write; tests use a syntactically valid synthetic domain and validate successful `TokenOut` serialization. | Focused backend suite passed. |
+
+### 2026-12-01 local verification
+
+- Focused backend suite: **54 passed, 0 failed** (10 deprecation/third-party warnings).
+- Frontend suite: **11 passed, 0 failed**.
+- CRACO production build: passed.
+- Full local backend command: **54 passed, 25 setup errors**. Every error is a fail-closed real-Mongo fixture without `MONGO_INTEGRATION_URL`; it was not skipped or replaced by mocks.

@@ -23,7 +23,7 @@ from typing import List, Literal, Optional
 import cloudinary
 import cloudinary.utils
 from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, TypeAdapter, ValidationError
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -1049,7 +1049,13 @@ async def on_start():
             if missing:
                 raise RuntimeError(f"Production configuration is incomplete: {', '.join(missing)}")
         await db.command("ping")
-        admin_email = SUPER_ADMIN_EMAIL.lower().strip()
+        try:
+            # Do this before any provisioning write. Pydantic/email-validator
+            # rejects reserved test domains such as example.test, which would
+            # otherwise surface later as a login response-validation failure.
+            admin_email = TypeAdapter(EmailStr).validate_python(SUPER_ADMIN_EMAIL.lower().strip())
+        except ValidationError as error:
+            raise RuntimeError("SUPER_ADMIN_EMAIL must be a valid deliverable email address") from error
         admin_phone = None
         if os.getenv("SUPER_ADMIN_PHONE"):
             try:
@@ -1141,7 +1147,9 @@ async def on_start():
         await db.razorpay_refunds.create_index([("razorpay_payment_id", 1), ("razorpay_mode", 1), ("status", 1)])
         await db.subscription_credit_grants.create_index("payment_id", unique=True)
         await db.premium_trial_credit_grants.create_index("trial_marker", unique=True)
-        await db.premium_trial_credit_grants.create_index("lease_expires_at", expireAfterSeconds=0)
+        # Grant documents are durable idempotency evidence. A TTL index on a
+        # processing lease could erase that evidence before recovery.
+        await db.premium_trial_credit_grants.create_index([("status", 1), ("lease_expires_at", 1)])
         # Unlike legacy subscription records, trial claims are a new isolated
         # concurrency boundary and may safely require one document/company.
         await db.premium_trial_claims.create_index("company_id", unique=True)

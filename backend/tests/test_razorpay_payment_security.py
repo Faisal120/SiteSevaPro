@@ -10,7 +10,7 @@ from fastapi import HTTPException
 os.environ.setdefault("MONGO_URL", "mongodb://127.0.0.1:27017")
 os.environ.setdefault("DB_NAME", "siteseva_razorpay_test")
 os.environ.setdefault("JWT_SECRET", "test-jwt-secret")
-os.environ.setdefault("SUPER_ADMIN_EMAIL", "admin@example.test")
+os.environ.setdefault("SUPER_ADMIN_EMAIL", "admin@testing.sitesevapro.in")
 os.environ.setdefault("SUPER_ADMIN_PASSWORD", "not-a-production-password")
 os.environ.setdefault("RAZORPAY_KEY_ID", "rzp_test_key")
 os.environ.setdefault("RAZORPAY_KEY_SECRET", "test-secret")

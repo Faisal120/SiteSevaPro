@@ -26,10 +26,18 @@ export default function Login() {
       const redirect = u.must_change_password ? "/change-password" : u.role === "SUPER_ADMIN" ? "/app/admin" : "/app/dashboard";
       nav(loc.state?.from || redirect, { replace: true });
     } catch (err) {
+      const status = err?.response?.status;
       const detail = err?.response?.data?.detail;
       if (detail?.status === "PASSWORD_SETUP_REQUIRED") {
         toast.info("Create your password to activate this account.");
         nav("/activate-account", { state: { identifier: email }, replace: false });
+        return;
+      }
+      if (status >= 500 || !err?.response) {
+        // A provisioning/configuration or connectivity failure is not an
+        // invalid-password event. Keep server internals out of the UI while
+        // giving the customer an honest retry message.
+        toast.error("Sign-in is temporarily unavailable. Please try again shortly.");
         return;
       }
       const message = typeof detail === "object" ? detail.message || detail.status : detail;

@@ -53,7 +53,7 @@ async def _ensure_indexes(database, report: dict, *, apply: bool) -> None:
         "founding_offer_company_claims.company_id (unique)",
         "founding_offer_company_claims.status + expires_at",
         "premium_trial_credit_grants.trial_marker (unique)",
-        "premium_trial_credit_grants.lease_expires_at (TTL)",
+        "premium_trial_credit_grants.status + lease_expires_at (non-TTL)",
         "premium_trial_claims.company_id (unique)",
         "premium_trial_claims.status + lease_expires_at",
         "design_transactions.premium_trial_marker (unique sparse)",
@@ -63,7 +63,13 @@ async def _ensure_indexes(database, report: dict, *, apply: bool) -> None:
     await database.founding_offer_company_claims.create_index("company_id", unique=True)
     await database.founding_offer_company_claims.create_index([("status", 1), ("expires_at", 1)])
     await database.premium_trial_credit_grants.create_index("trial_marker", unique=True)
-    await database.premium_trial_credit_grants.create_index("lease_expires_at", expireAfterSeconds=0)
+    # A former TTL index named lease_expires_at_1 can delete a PROCESSING
+    # grant record before its wallet marker is reconciled. Remove only that
+    # exact TTL index, then retain a non-expiring recovery lookup index.
+    async for index in database.premium_trial_credit_grants.list_indexes():
+        if index.get("key") == {"lease_expires_at": 1} and "expireAfterSeconds" in index:
+            await database.premium_trial_credit_grants.drop_index(index["name"])
+    await database.premium_trial_credit_grants.create_index([("status", 1), ("lease_expires_at", 1)])
     await database.premium_trial_claims.create_index("company_id", unique=True)
     await database.premium_trial_claims.create_index([("status", 1), ("lease_expires_at", 1)])
     await database.design_transactions.create_index("premium_trial_marker", unique=True, sparse=True)
@@ -85,6 +91,7 @@ async def run(*, apply: bool, confirmed_database: str | None) -> dict:
         "mode": "apply" if apply else "dry_run",
         "database": database_name,
         "subscriptions_catalogued": 0,
+        "empty_catalog_versions": 0,
         "legacy_pro_records_preserved": 0,
         "duplicate_premium_trial_claims": 0,
         "trial_records_reviewed": 0,
@@ -97,6 +104,10 @@ async def run(*, apply: bool, confirmed_database: str | None) -> dict:
     }
     try:
         await client.admin.command("ping")
+        # Complete every preflight before any document or index mutation. The
+        # report is deliberately useful in dry-run mode and blocks apply mode
+        # if historic data needs human review.
+        await _ensure_indexes(database, report, apply=False)
         async for subscription in database.subscriptions.find({}, {"_id": 1, "plan": 1, "catalog_version": 1, "trial": 1, "trial_type": 1, "trial_expiry": 1}):
             if str(subscription.get("plan", "")).upper() == "PRO":
                 report["legacy_pro_records_preserved"] += 1
@@ -109,14 +120,12 @@ async def run(*, apply: bool, confirmed_database: str | None) -> dict:
                     datetime.fromisoformat(str(expiry).replace("Z", "+00:00"))
                 except (TypeError, ValueError):
                     report["trial_records_with_malformed_expiry"] += 1
-            if subscription.get("catalog_version"):
+            catalog_version = subscription.get("catalog_version")
+            if isinstance(catalog_version, str) and catalog_version.strip():
                 continue
+            if catalog_version is not None:
+                report["empty_catalog_versions"] += 1
             report["subscriptions_catalogued"] += 1
-            if apply:
-                await database.subscriptions.update_one(
-                    {"_id": subscription["_id"], "catalog_version": {"$exists": False}},
-                    {"$set": {"catalog_version": CATALOG_VERSION}},
-                )
 
         # Legacy development/review slots may lack durable three-period terms.
         # Approved terms only fill missing fields; existing commitments win.
@@ -140,11 +149,37 @@ async def run(*, apply: bool, confirmed_database: str | None) -> dict:
             if not set_fields:
                 continue
             report["founding_slots_updated"] += 1
-            if apply:
-                set_fields["migration_terms_snapshot_at"] = _now()
-                await database.founding_offer_slots.update_one({"_id": slot["_id"]}, {"$set": set_fields})
-
-        await _ensure_indexes(database, report, apply=apply)
+        if report["trial_records_with_malformed_expiry"]:
+            report["index_blockers"].append(
+                "subscriptions contains Premium trial records with malformed or missing trial_expiry; review before applying"
+            )
+        if report["ambiguous_founding_slots"]:
+            report["index_blockers"].append(
+                "redeemed founding-offer slots without a durable payment marker require review before applying"
+            )
+        if apply and report["index_blockers"]:
+            raise SystemExit("Refusing to apply while migration preflight reports blockers; run dry-run and resolve them first")
+        if apply:
+            await database.subscriptions.update_many(
+                {"$or": [
+                    {"catalog_version": {"$exists": False}},
+                    {"catalog_version": None},
+                    {"catalog_version": ""},
+                ]},
+                {"$set": {"catalog_version": CATALOG_VERSION}},
+            )
+            async for slot in database.founding_offer_slots.find({"status": "REDEEMED"}):
+                set_fields = {}
+                if not isinstance(slot.get("price_inr"), int): set_fields["price_inr"] = 999
+                if not isinstance(slot.get("regular_price_inr"), int): set_fields["regular_price_inr"] = 1499
+                if not isinstance(slot.get("billing_periods"), int) or slot.get("billing_periods", 0) < 1: set_fields["billing_periods"] = 3
+                if not isinstance(slot.get("promotion_periods_redeemed"), int) or slot.get("promotion_periods_redeemed", 0) < 1: set_fields["promotion_periods_redeemed"] = 1
+                if not isinstance(slot.get("promotion_applied_payment_ids"), list):
+                    set_fields["promotion_applied_payment_ids"] = [slot["payment_id"]]
+                if set_fields:
+                    set_fields["migration_terms_snapshot_at"] = _now()
+                    await database.founding_offer_slots.update_one({"_id": slot["_id"]}, {"$set": set_fields})
+            await _ensure_indexes(database, report, apply=True)
     except DuplicateKeyError as error:
         raise SystemExit("Refusing to create a required unique index because existing records conflict; resolve the reported duplicates first") from error
     finally:

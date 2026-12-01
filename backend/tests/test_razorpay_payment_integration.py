@@ -18,7 +18,7 @@ from motor.motor_asyncio import AsyncIOMotorClient
 os.environ.setdefault("MONGO_URL", "mongodb://127.0.0.1:27018")
 os.environ.setdefault("DB_NAME", "sitesevapro_razorpay_test")
 os.environ.setdefault("JWT_SECRET", "test-jwt-secret")
-os.environ.setdefault("SUPER_ADMIN_EMAIL", "admin@example.test")
+os.environ.setdefault("SUPER_ADMIN_EMAIL", "admin@testing.sitesevapro.in")
 os.environ.setdefault("SUPER_ADMIN_PASSWORD", "not-a-production-password")
 
 from services import razorpay_payment_service as payment_module
@@ -82,6 +82,7 @@ def mongo_db(monkeypatch, mongo_event_loop):
         run(mongo_event_loop, database.founding_offer_slots.create_index("id", unique=True))
         run(mongo_event_loop, database.founding_offer_company_claims.create_index("company_id", unique=True))
         run(mongo_event_loop, database.premium_trial_credit_grants.create_index("trial_marker", unique=True))
+        run(mongo_event_loop, database.premium_trial_credit_grants.create_index([("status", 1), ("lease_expires_at", 1)]))
         run(mongo_event_loop, database.premium_trial_claims.create_index("company_id", unique=True))
         run(mongo_event_loop, database.design_transactions.create_index("premium_trial_marker", unique=True, sparse=True))
         run(mongo_event_loop, database.subscription_settings.create_index("id", unique=True))
@@ -496,6 +497,26 @@ def test_expired_trial_claim_recovers_without_changing_original_trial_or_grantin
         with pytest.raises(HTTPException) as error:
             await subscription_module.SubscriptionService().activate_premium_trial("recovered-trial", "admin-3")
         assert error.value.status_code == 409
+    run(mongo_event_loop, scenario())
+
+
+def test_stale_trial_worker_cannot_finish_or_release_a_taken_over_lease(mongo_db, mongo_event_loop, monkeypatch):
+    async def scenario():
+        monkeypatch.setenv("PREMIUM_TRIAL_ENABLED", "true")
+        service = subscription_module.SubscriptionService()
+        first = await service._claim_premium_trial("fenced-trial", "admin-1")
+        await mongo_db.premium_trial_claims.update_one(
+            {"company_id": "fenced-trial"},
+            {"$set": {"lease_expires_at": datetime.now(timezone.utc) - timedelta(seconds=1)}},
+        )
+        recovered = await service._claim_premium_trial("fenced-trial", "admin-2")
+        assert recovered and recovered["lease_id"] != first["lease_id"]
+        assert await service._finish_trial_claim(first, "APPLIED") is False
+        current = await mongo_db.premium_trial_claims.find_one({"company_id": "fenced-trial"})
+        assert current["lease_id"] == recovered["lease_id"]
+        assert current["status"] == "PROCESSING"
+        assert await service._finish_trial_claim(recovered, "APPLIED") is True
+        assert (await mongo_db.premium_trial_claims.find_one({"company_id": "fenced-trial"}))["status"] == "APPLIED"
     run(mongo_event_loop, scenario())
 
 

@@ -124,8 +124,14 @@ sudo -u siteseva /opt/siteseva/venv/bin/python backend/scripts/migrate_subscript
 sudo -u siteseva /opt/siteseva/venv/bin/python backend/scripts/migrate_subscription_pricing.py --apply --confirm-db sitesevapro_prod
 ```
 
-The script does not alter historical prices, payment records, invoices or
-existing customer expiry dates. Premium trials are granted by Super Admin,
+Do not run the apply command until the isolated restore dry-run has no
+duplicate-claim, malformed-trial or ambiguous founding-slot blockers and the
+full real-Mongo payment suite passes. Apply normalizes only missing, `null`, or
+empty subscription catalogue versions; it does not alter historical prices,
+payment records, invoices or existing customer expiry dates. It also replaces
+the legacy Premium-trial-grant lease TTL index with a non-TTL recovery index,
+so interrupted grant idempotency records cannot disappear before recovery.
+Premium trials are granted by Super Admin,
 last 15 days by default, and downgrade to Free limits at expiry without
 deleting customer data.
 
